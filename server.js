@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url';
 import ExcelJS from 'exceljs';
 import { scrapeGoogleMaps, normalizeWhatsAppPhone } from './scraper.js';
 import { generateExcel } from './excel-generator.js';
+import { whatsappSender } from './whatsapp-sender.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,7 +45,10 @@ const DEFAULT_DB = {
   settings: {
     defaultCountryCode: '54',
     whatsappTemplate:
-      '¡Hola {nombre}! 👋 Los encontré buscando *{rubro}* en Google Maps ({lugar}) y quería ponerme en contacto con ustedes.'
+      '¡Hola {nombre}! 👋 Los encontré buscando *{rubro}* en Google Maps ({lugar}) y quería ponerme en contacto con ustedes.',
+    whatsappMessages: ['Hola', 'Buenas tardes, ¿cómo están?'],
+    whatsappAccounts: [{ id: 'principal', name: 'Cuenta principal' }],
+    activeWhatsappAccount: 'principal'
   },
   sections: []
 };
@@ -251,10 +255,16 @@ app.post('/api/sections/:sectionId/export-excel', async (req, res) => {
 });
 
 /**
- * 8. PUT /api/settings -> Update global WhatsApp template and default country code
+ * 8. PUT /api/settings -> Update global WhatsApp template, message sequence, accounts, and default country code
  */
 app.put('/api/settings', (req, res) => {
-  const { defaultCountryCode, whatsappTemplate } = req.body;
+  const {
+    defaultCountryCode,
+    whatsappTemplate,
+    whatsappMessages,
+    whatsappAccounts,
+    activeWhatsappAccount
+  } = req.body;
   const db = readDb();
 
   if (typeof defaultCountryCode === 'string' && defaultCountryCode.trim()) {
@@ -262,6 +272,19 @@ app.put('/api/settings', (req, res) => {
   }
   if (typeof whatsappTemplate === 'string') {
     db.settings.whatsappTemplate = whatsappTemplate;
+  }
+  if (Array.isArray(whatsappMessages)) {
+    db.settings.whatsappMessages = whatsappMessages
+      .map((m) => String(m ?? ''))
+      .filter((m, idx, arr) => m.trim().length > 0 || arr.length === 1);
+  }
+  if (Array.isArray(whatsappAccounts) && whatsappAccounts.length > 0) {
+    db.settings.whatsappAccounts = whatsappAccounts
+      .filter((a) => a && a.id && a.name)
+      .map((a) => ({ id: String(a.id), name: String(a.name).trim() }));
+  }
+  if (typeof activeWhatsappAccount === 'string' && activeWhatsappAccount.trim()) {
+    db.settings.activeWhatsappAccount = activeWhatsappAccount.trim();
   }
 
   writeDb(db);
@@ -653,6 +676,273 @@ app.post('/api/export-excel', async (req, res) => {
   } catch (error) {
     console.error('Error generando Excel bajo demanda:', error);
     res.status(500).json({ error: 'Error al generar el reporte Excel.' });
+  }
+});
+
+/**
+ * ============================================================================
+ * WHATSAPP AUTO-SENDER ENDPOINTS (Playwright + WhatsApp Web Local Session)
+ * ============================================================================
+ */
+whatsappSender.setContactUpdateHandler((sectionId, contactId, result) => {
+  try {
+    const db = readDb();
+    const sec = db.sections.find((s) => s.id === sectionId);
+    if (!sec) return;
+    const contact = (sec.contacts || []).find((c) => c.id === contactId);
+    if (!contact) return;
+
+    if (result.status === 'sent') {
+      contact.contacted = true;
+      contact.contactedAt = new Date().toISOString();
+      contact.lastSendStatus = 'sent';
+      contact.lastSendError = null;
+    } else if (result.status === 'invalid') {
+      contact.lastSendStatus = 'invalid';
+      contact.lastSendError = result.reason || 'Número sin WhatsApp';
+    } else if (result.status === 'error') {
+      contact.lastSendStatus = 'error';
+      contact.lastSendError = result.reason || 'Error al enviar';
+    }
+
+    sec.updatedAt = new Date().toISOString();
+    writeDb(db);
+    whatsappSender.emit('contact_updated', { sectionId, contactId, result });
+  } catch (err) {
+    console.error('Error actualizando estado de contacto tras envío:', err);
+  }
+});
+
+function interpolateVariables(text, contact) {
+  return String(text || '')
+    .replace(/\{nombre\}/gi, contact.name || '')
+    .replace(/\{rubro\}/gi, contact.category || 'comercio')
+    .replace(/\{categoria\}/gi, contact.category || 'comercio')
+    .replace(/\{lugar\}/gi, contact.address || 'su zona')
+    .replace(/\{direccion\}/gi, contact.address || 'su zona')
+    .replace(/\{web\}/gi, contact.website || '');
+}
+
+function buildPersonalizedSequence(messagesArray, fallbackTemplate, contact, customMessages = {}) {
+  if (customMessages && typeof customMessages[contact.id] === 'string' && customMessages[contact.id].trim()) {
+    return customMessages[contact.id]
+      .split(/\n---\n/)
+      .map((part) => interpolateVariables(part, contact).trim())
+      .filter(Boolean);
+  }
+  const sourceList =
+    Array.isArray(messagesArray) && messagesArray.some((m) => String(m || '').trim())
+      ? messagesArray
+      : [fallbackTemplate || 'Hola'];
+  return sourceList.map((m) => interpolateVariables(m, contact).trim()).filter(Boolean);
+}
+
+app.get('/api/whatsapp/status', (req, res) => {
+  res.json({ success: true, state: whatsappSender.getState() });
+});
+
+app.get('/api/whatsapp/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  const send = (payload) => {
+    try {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    } catch {}
+  };
+
+  send({ type: 'state', state: whatsappSender.getState() });
+
+  const onState = (state) => send({ type: 'state', state });
+  const onContactUpdated = (info) => send({ type: 'contact_updated', ...info });
+
+  whatsappSender.on('state', onState);
+  whatsappSender.on('contact_updated', onContactUpdated);
+
+  const hb = setInterval(() => {
+    try {
+      res.write(`:heartbeat\n\n`);
+    } catch {}
+  }, 15000);
+
+  req.on('close', () => {
+    clearInterval(hb);
+    whatsappSender.off('state', onState);
+    whatsappSender.off('contact_updated', onContactUpdated);
+  });
+});
+
+app.post('/api/whatsapp/connect', async (req, res) => {
+  try {
+    const db = readDb();
+    const accountId = req.body?.accountId || db.settings.activeWhatsappAccount || 'principal';
+    const state = await whatsappSender.connect(accountId);
+    res.json({ success: true, state });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/whatsapp/disconnect', async (req, res) => {
+  try {
+    const clearSession = Boolean(req.body?.clearSession);
+    const accountId = req.body?.accountId || null;
+    const state = await whatsappSender.disconnect(clearSession, accountId);
+    res.json({ success: true, state });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/whatsapp/campaign/start', async (req, res) => {
+  try {
+    const {
+      sectionId,
+      contactIds,
+      customMessages = {},
+      messages,
+      template,
+      accountId,
+      minDelaySec = 10,
+      maxDelaySec = 18,
+      betweenMsgMinSec = 2,
+      betweenMsgMaxSec = 4
+    } = req.body || {};
+
+    const db = readDb();
+    const sec = db.sections.find((s) => s.id === sectionId);
+    if (!sec) {
+      return res.status(404).json({ success: false, error: 'Sección no encontrada.' });
+    }
+
+    const activeAccount = accountId || db.settings.activeWhatsappAccount || 'principal';
+    const activeMessages =
+      Array.isArray(messages) && messages.some((m) => String(m || '').trim())
+        ? messages
+        : db.settings.whatsappMessages;
+    const activeTemplate =
+      typeof template === 'string' && template.trim()
+        ? template
+        : db.settings.whatsappTemplate;
+
+    const idFilter = Array.isArray(contactIds) && contactIds.length > 0 ? new Set(contactIds) : null;
+    const countryCode = sec.countryCode || db.settings.defaultCountryCode || '54';
+
+    const items = [];
+    for (const c of sec.contacts || []) {
+      if (idFilter && !idFilter.has(c.id)) continue;
+      if (!idFilter && c.contacted) continue;
+
+      const normalizedPhone =
+        normalizeWhatsAppPhone(c.phone || '', c.whatsapp || '', countryCode) ||
+        String(c.whatsappPhone || '').replace(/\D/g, '');
+      if (!normalizedPhone) continue;
+
+      const personalizedSequence = buildPersonalizedSequence(
+        activeMessages,
+        activeTemplate,
+        c,
+        customMessages
+      );
+      if (personalizedSequence.length === 0) continue;
+
+      items.push({
+        contactId: c.id,
+        name: c.name || 'Contacto',
+        phone: normalizedPhone,
+        messages: personalizedSequence
+      });
+    }
+
+    if (items.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No hay contactos pendientes con número de teléfono válido para enviar.'
+      });
+    }
+
+    const state = await whatsappSender.startCampaign({
+      sectionId: sec.id,
+      sectionName: sec.name,
+      items,
+      accountId: activeAccount,
+      minDelaySec,
+      maxDelaySec,
+      betweenMsgMinSec,
+      betweenMsgMaxSec
+    });
+
+    res.json({ success: true, queued: items.length, state });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/whatsapp/campaign/pause', (req, res) => {
+  res.json({ success: true, state: whatsappSender.pauseCampaign() });
+});
+
+app.post('/api/whatsapp/campaign/resume', (req, res) => {
+  res.json({ success: true, state: whatsappSender.resumeCampaign() });
+});
+
+app.post('/api/whatsapp/campaign/stop', (req, res) => {
+  res.json({ success: true, state: whatsappSender.stopCampaign() });
+});
+
+app.post('/api/whatsapp/send-one', async (req, res) => {
+  try {
+    const { sectionId, contactId, messages, message, accountId } = req.body || {};
+    const db = readDb();
+    const sec = db.sections.find((s) => s.id === sectionId);
+    if (!sec) {
+      return res.status(404).json({ success: false, error: 'Sección no encontrada.' });
+    }
+    const contact = (sec.contacts || []).find((c) => c.id === contactId);
+    if (!contact) {
+      return res.status(404).json({ success: false, error: 'Contacto no encontrado.' });
+    }
+
+    const activeAccount = accountId || db.settings.activeWhatsappAccount || 'principal';
+    const countryCode = sec.countryCode || db.settings.defaultCountryCode || '54';
+    const normalizedPhone =
+      normalizeWhatsAppPhone(contact.phone || '', contact.whatsapp || '', countryCode) ||
+      String(contact.whatsappPhone || '').replace(/\D/g, '');
+
+    if (!normalizedPhone) {
+      return res.status(400).json({ success: false, error: 'Este contacto no tiene teléfono válido.' });
+    }
+
+    let finalMessages = [];
+    if (Array.isArray(messages) && messages.some((m) => String(m || '').trim())) {
+      finalMessages = messages.map((m) => interpolateVariables(m, contact).trim()).filter(Boolean);
+    } else if (typeof message === 'string' && message.trim()) {
+      finalMessages = message
+        .split(/\n---\n/)
+        .map((m) => interpolateVariables(m, contact).trim())
+        .filter(Boolean);
+    } else {
+      finalMessages = buildPersonalizedSequence(
+        db.settings.whatsappMessages,
+        db.settings.whatsappTemplate,
+        contact
+      );
+    }
+
+    const result = await whatsappSender.sendSingle({
+      sectionId: sec.id,
+      contactId: contact.id,
+      name: contact.name || 'Contacto',
+      phone: normalizedPhone,
+      messages: finalMessages,
+      accountId: activeAccount
+    });
+
+    res.json({ success: result.status === 'sent', result, state: whatsappSender.getState() });
+  } catch (err) {
+    res.status(400).json({ success: false, error: err.message });
   }
 });
 

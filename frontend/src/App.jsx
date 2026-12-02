@@ -19,7 +19,11 @@ const ICON_PATHS = {
   descargar: 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z',
   borrar: 'M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z',
   agregar: 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z',
-  detener: 'M6 6h12v12H6z'
+  detener: 'M6 6h12v12H6z',
+  enviar: 'M2.01 21L23 12 2.01 3 2 10l15 2-15 2z',
+  pausa: 'M6 19h4V5H6v14zm8-14v14h4V5h-4z',
+  play: 'M8 5v14l11-7z',
+  rayo: 'M7 2v11h3v9l7-12h-4l4-8z'
 };
 
 function MaterialIcon({ name, size = 24, className = '', style = {} }) {
@@ -116,6 +120,15 @@ export default function App() {
   const [whatsappTemplate, setWhatsappTemplate] = useState(
     '¡Hola {nombre}! 👋 Los encontré buscando *{rubro}* en Google Maps ({lugar}) y quería ponerme en contacto con ustedes.'
   );
+  const [whatsappMessages, setWhatsappMessages] = useState([
+    'Hola',
+    'Buenas tardes, ¿cómo están?'
+  ]);
+  const [whatsappAccounts, setWhatsappAccounts] = useState([
+    { id: 'principal', name: 'Cuenta principal' }
+  ]);
+  const [activeWhatsappAccount, setActiveWhatsappAccount] = useState('principal');
+  const [waShowAutoConfig, setWaShowAutoConfig] = useState(true);
   const [savingSettings, setSavingSettings] = useState(false);
 
   // Visor de archivos Excel locales guardados en la carpeta excels/
@@ -143,7 +156,34 @@ export default function App() {
   const [exportingSectionId, setExportingSectionId] = useState(null);
   const [simulationMode, setSimulationMode] = useState(false);
 
+  // Envío automático de WhatsApp (Playwright + WhatsApp Web)
+  const [waState, setWaState] = useState({
+    status: 'idle',
+    isBrowserOpen: false,
+    isConnected: false,
+    sectionId: null,
+    sectionName: '',
+    total: 0,
+    currentIndex: 0,
+    sentCount: 0,
+    invalidCount: 0,
+    failedCount: 0,
+    currentContact: null,
+    countdownSeconds: 0,
+    minDelaySec: 10,
+    maxDelaySec: 18,
+    lastError: null,
+    logs: []
+  });
+  const [waDelayPreset, setWaDelayPreset] = useState('seguro'); // rapido | seguro | lento
+  const [waScope, setWaScope] = useState('pendientes'); // pendientes | filtrados
+  const [waBusyAction, setWaBusyAction] = useState(false);
+  const [waSendingOneId, setWaSendingOneId] = useState(null);
+  const [waShowLogs, setWaShowLogs] = useState(false);
+  const [waErrorBanner, setWaErrorBanner] = useState(null);
+
   const eventSourceRef = useRef(null);
+  const waStreamRef = useRef(null);
   const simIntervalRef = useRef(null);
   const menuAppsRef = useRef(null);
   const menuBtnRef = useRef(null);
@@ -192,6 +232,21 @@ export default function App() {
           if (data.settings.whatsappTemplate) {
             setWhatsappTemplate(data.settings.whatsappTemplate);
           }
+          if (
+            Array.isArray(data.settings.whatsappMessages) &&
+            data.settings.whatsappMessages.length > 0
+          ) {
+            setWhatsappMessages(data.settings.whatsappMessages);
+          }
+          if (
+            Array.isArray(data.settings.whatsappAccounts) &&
+            data.settings.whatsappAccounts.length > 0
+          ) {
+            setWhatsappAccounts(data.settings.whatsappAccounts);
+          }
+          if (data.settings.activeWhatsappAccount) {
+            setActiveWhatsappAccount(data.settings.activeWhatsappAccount);
+          }
           if (data.settings.defaultCountryCode) {
             const idx = COUNTRY_CHIP_OPTIONS.findIndex(
               (c) => c.code === String(data.settings.defaultCountryCode)
@@ -201,10 +256,11 @@ export default function App() {
         }
         if (selectId) {
           setActiveSectionId(selectId);
-        } else if (!activeSectionId && list.length > 0) {
-          setActiveSectionId(list[0].id);
-        } else if (activeSectionId && !list.some((s) => s.id === activeSectionId)) {
-          setActiveSectionId(list.length > 0 ? list[0].id : null);
+        } else {
+          setActiveSectionId((prev) => {
+            if (prev && list.some((s) => s.id === prev)) return prev;
+            return list.length > 0 ? list[0].id : null;
+          });
         }
       }
     } catch (err) {
@@ -215,8 +271,42 @@ export default function App() {
   useEffect(() => {
     fetchSectionsAndSettings();
     fetchExcelFiles();
+
+    // Conectar al stream SSE en vivo del motor de envío automático de WhatsApp
+    let reconnectTimer = null;
+    const connectWaStream = () => {
+      if (waStreamRef.current) {
+        try {
+          waStreamRef.current.close();
+        } catch {}
+      }
+      const es = new EventSource(`${backendUrl}/api/whatsapp/stream`);
+      waStreamRef.current = es;
+
+      es.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          if (payload.type === 'state' && payload.state) {
+            setWaState(payload.state);
+          } else if (payload.type === 'contact_updated') {
+            fetchSectionsAndSettings();
+          }
+        } catch {}
+      };
+
+      es.onerror = () => {
+        es.close();
+        waStreamRef.current = null;
+        reconnectTimer = setTimeout(connectWaStream, 4000);
+      };
+    };
+
+    connectWaStream();
+
     return () => {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       if (eventSourceRef.current) eventSourceRef.current.close();
+      if (waStreamRef.current) waStreamRef.current.close();
       if (simIntervalRef.current) clearInterval(simIntervalRef.current);
     };
   }, []);
@@ -250,10 +340,11 @@ export default function App() {
     setLogs((prev) => [...prev, { text, time }]);
   };
 
-  // Guardar configuración global (plantilla WhatsApp y código de país)
+  // Guardar configuración global (secuencia de mensajes, cuentas de WhatsApp y código de país)
   const handleSaveSettings = async (
     newTemplate = whatsappTemplate,
-    newCountryCode = currentCountry.code
+    newCountryCode = currentCountry.code,
+    overrides = {}
   ) => {
     setSavingSettings(true);
     try {
@@ -262,7 +353,10 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           whatsappTemplate: newTemplate,
-          defaultCountryCode: newCountryCode
+          defaultCountryCode: newCountryCode,
+          whatsappMessages: overrides.whatsappMessages ?? whatsappMessages,
+          whatsappAccounts: overrides.whatsappAccounts ?? whatsappAccounts,
+          activeWhatsappAccount: overrides.activeWhatsappAccount ?? activeWhatsappAccount
         })
       });
     } catch (err) {
@@ -724,26 +818,280 @@ export default function App() {
     setTimeout(() => setCopiedId(null), 1600);
   };
 
-  // Construir mensaje y link de WhatsApp para un contacto
+  // Presets de mensajes (conversacionales cortos o completos con datos del lugar)
+  const MESSAGE_PRESETS = [
+    {
+      id: 'saludo_tarde',
+      label: 'Hola + Buenas tardes',
+      messages: ['Hola', 'Buenas tardes, ¿cómo están?']
+    },
+    {
+      id: 'saludo_corto',
+      label: 'Hola + ¿Cómo estás?',
+      messages: ['Hola', '¿Cómo estás?']
+    },
+    {
+      id: 'completo_datos',
+      label: 'Completo ({nombre}, {lugar})',
+      messages: [
+        '¡Hola {nombre}! 👋 Los encontré buscando *{rubro}* en Google Maps ({lugar}) y quería ponerme en contacto con ustedes.'
+      ]
+    },
+    {
+      id: 'hola_y_completo',
+      label: 'Hola + Completo',
+      messages: [
+        'Hola, buenas tardes',
+        'Vi a {nombre} en Google Maps ({lugar}) y quería hacerles una consulta rápida.'
+      ]
+    }
+  ];
+
+  const interpolateContactText = (rawText, contact) =>
+    String(rawText || '')
+      .replace(/\{nombre\}/gi, contact?.name || '')
+      .replace(/\{rubro\}/gi, contact?.category || 'comercio')
+      .replace(/\{categoria\}/gi, contact?.category || 'comercio')
+      .replace(/\{lugar\}/gi, contact?.address || 'su zona')
+      .replace(/\{direccion\}/gi, contact?.address || 'su zona')
+      .replace(/\{web\}/gi, contact?.website || '');
+
+  // Construir la secuencia de mensajes personalizados para un contacto
+  const buildWhatsAppSequence = (contact) => {
+    if (customMessages[contact.id] !== undefined) {
+      return String(customMessages[contact.id])
+        .split(/\n---\n/)
+        .map((part) => interpolateContactText(part, contact).trim())
+        .filter(Boolean);
+    }
+    const baseList =
+      Array.isArray(whatsappMessages) && whatsappMessages.some((m) => String(m || '').trim())
+        ? whatsappMessages
+        : [whatsappTemplate || 'Hola'];
+    return baseList.map((m) => interpolateContactText(m, contact).trim()).filter(Boolean);
+  };
+
+  // Construir texto plano (para edición rápida o link manual wa.me)
   const buildWhatsAppMessage = (contact) => {
     if (customMessages[contact.id] !== undefined) {
       return customMessages[contact.id];
     }
-    return (whatsappTemplate || '')
-      .replace(/\{nombre\}/gi, contact.name || '')
-      .replace(/\{rubro\}/gi, contact.category || 'comercio')
-      .replace(/\{categoria\}/gi, contact.category || 'comercio')
-      .replace(/\{lugar\}/gi, contact.address || 'su zona')
-      .replace(/\{direccion\}/gi, contact.address || 'su zona')
-      .replace(/\{web\}/gi, contact.website || '');
+    return buildWhatsAppSequence(contact).join('\n');
   };
 
   const buildWhatsAppUrl = (contact) => {
     const cleanPhone = (contact.whatsappPhone || contact.phone || '').replace(/\D/g, '');
     if (!cleanPhone) return null;
-    const msg = buildWhatsAppMessage(contact);
+    const msg = buildWhatsAppSequence(contact).join('\n');
     return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(msg)}`;
   };
+
+  // Actualizar secuencia de mensajes y guardar en equipo
+  const updateMessageSequence = (nextList) => {
+    const safeList = nextList.length > 0 ? nextList : [''];
+    setWhatsappMessages(safeList);
+    const joined = safeList.filter((m) => m.trim()).join('\n');
+    setWhatsappTemplate(joined);
+    handleSaveSettings(joined, currentCountry.code, { whatsappMessages: safeList });
+  };
+
+  const handleApplyMessagePreset = (preset) => {
+    updateMessageSequence([...preset.messages]);
+  };
+
+  const handleSelectWhatsappAccount = (accountId) => {
+    setActiveWhatsappAccount(accountId);
+    handleSaveSettings(whatsappTemplate, currentCountry.code, {
+      activeWhatsappAccount: accountId
+    });
+  };
+
+  const handleAddWhatsappAccount = () => {
+    const name = window.prompt('Nombre de la nueva cuenta de WhatsApp (ej: Ventas, Personal, Cuenta 2):');
+    if (!name || !name.trim()) return;
+    const slug =
+      name
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '_')
+        .replace(/_+/g, '_')
+        .slice(0, 20) || `cuenta_${Date.now()}`;
+    const uniqueId = whatsappAccounts.some((a) => a.id === slug)
+      ? `${slug}_${Date.now().toString().slice(-3)}`
+      : slug;
+    const nextAccounts = [...whatsappAccounts, { id: uniqueId, name: name.trim() }];
+    setWhatsappAccounts(nextAccounts);
+    setActiveWhatsappAccount(uniqueId);
+    handleSaveSettings(whatsappTemplate, currentCountry.code, {
+      whatsappAccounts: nextAccounts,
+      activeWhatsappAccount: uniqueId
+    });
+  };
+
+  // ============================================================================
+  // CONTROLADORES DE ENVÍO AUTOMÁTICO POR WHATSAPP WEB
+  // ============================================================================
+  const DELAY_PRESETS = {
+    rapido: { label: 'Rápido (6–10s)', min: 6, max: 10 },
+    seguro: { label: 'Seguro (10–18s)', min: 10, max: 18 },
+    lento: { label: 'Pausado (20–35s)', min: 20, max: 35 }
+  };
+
+  const handleConnectWhatsApp = async (targetAccountId = activeWhatsappAccount) => {
+    setWaBusyAction(true);
+    setWaErrorBanner(null);
+    try {
+      const res = await fetch(`${backendUrl}/api/whatsapp/connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: targetAccountId })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setWaErrorBanner(data.error || 'No se pudo abrir WhatsApp Web.');
+      } else if (data.state) {
+        setWaState(data.state);
+      }
+    } catch {
+      setWaErrorBanner('Error conectando con el servidor local.');
+    } finally {
+      setWaBusyAction(false);
+    }
+  };
+
+  const handleDisconnectWhatsApp = async (clearSession = false) => {
+    setWaBusyAction(true);
+    setWaErrorBanner(null);
+    try {
+      const res = await fetch(`${backendUrl}/api/whatsapp/disconnect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clearSession, accountId: activeWhatsappAccount })
+      });
+      const data = await res.json();
+      if (data.state) setWaState(data.state);
+    } catch {
+      setWaErrorBanner('No se pudo desconectar WhatsApp Web.');
+    } finally {
+      setWaBusyAction(false);
+    }
+  };
+
+  const handleStartAutoCampaign = async () => {
+    if (!activeSection) return;
+    setWaErrorBanner(null);
+
+    const validMessages = whatsappMessages.map((m) => m.trim()).filter(Boolean);
+    if (validMessages.length === 0) {
+      setWaErrorBanner('Escribí al menos un mensaje para enviar antes de iniciar.');
+      return;
+    }
+
+    const targetList =
+      waScope === 'pendientes'
+        ? activeContacts.filter(
+            (c) => !c.contacted && c.lastSendStatus !== 'invalid' && (c.phone || c.whatsappPhone)
+          )
+        : filteredContacts.filter((c) => c.phone || c.whatsappPhone);
+
+    if (targetList.length === 0) {
+      setWaErrorBanner('No hay contactos con teléfono disponibles en esta selección.');
+      return;
+    }
+
+    const preset = DELAY_PRESETS[waDelayPreset] || DELAY_PRESETS.seguro;
+    setWaBusyAction(true);
+    try {
+      const res = await fetch(`${backendUrl}/api/whatsapp/campaign/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sectionId: activeSection.id,
+          contactIds: targetList.map((c) => c.id),
+          customMessages,
+          messages: validMessages,
+          template: whatsappTemplate,
+          accountId: activeWhatsappAccount,
+          minDelaySec: preset.min,
+          maxDelaySec: preset.max,
+          betweenMsgMinSec: 2,
+          betweenMsgMaxSec: 4
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setWaErrorBanner(data.error || 'No se pudo iniciar la campaña automática.');
+      } else if (data.state) {
+        setWaState(data.state);
+      }
+    } catch {
+      setWaErrorBanner('Error iniciando el envío automático.');
+    } finally {
+      setWaBusyAction(false);
+    }
+  };
+
+  const handlePauseAutoCampaign = async () => {
+    try {
+      const res = await fetch(`${backendUrl}/api/whatsapp/campaign/pause`, { method: 'POST' });
+      const data = await res.json();
+      if (data.state) setWaState(data.state);
+    } catch {}
+  };
+
+  const handleResumeAutoCampaign = async () => {
+    try {
+      const res = await fetch(`${backendUrl}/api/whatsapp/campaign/resume`, { method: 'POST' });
+      const data = await res.json();
+      if (data.state) setWaState(data.state);
+    } catch {}
+  };
+
+  const handleStopAutoCampaign = async () => {
+    try {
+      const res = await fetch(`${backendUrl}/api/whatsapp/campaign/stop`, { method: 'POST' });
+      const data = await res.json();
+      if (data.state) setWaState(data.state);
+    } catch {}
+  };
+
+  const handleAutoSendSingleContact = async (contact) => {
+    if (!activeSection) return;
+    setWaErrorBanner(null);
+    const sequence = buildWhatsAppSequence(contact);
+    if (sequence.length === 0) {
+      setWaErrorBanner('Escribí al menos un mensaje para enviar.');
+      return;
+    }
+    setWaSendingOneId(contact.id);
+    try {
+      const res = await fetch(`${backendUrl}/api/whatsapp/send-one`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sectionId: activeSection.id,
+          contactId: contact.id,
+          messages: sequence,
+          accountId: activeWhatsappAccount
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWaErrorBanner(data.error || 'No se pudo enviar el mensaje.');
+      }
+      await fetchSectionsAndSettings(activeSection.id);
+    } catch {
+      setWaErrorBanner('Error comunicando con WhatsApp Web.');
+    } finally {
+      setWaSendingOneId(null);
+    }
+  };
+
+  const isWaCampaignActive =
+    waState.status === 'launching' ||
+    waState.status === 'sending' ||
+    waState.status === 'paused' ||
+    (waState.status === 'waiting_qr' && waState.total > 0);
 
   // Abrir panel lateral en vista de secciones, contactos o excels
   const openDrawer = (view = 'sections', sectionId = null) => {
@@ -910,6 +1258,30 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2">
+          {/* Indicador en vivo si hay un envío automático de WhatsApp en curso */}
+          {isWaCampaignActive && (
+            <button
+              type="button"
+              id="boton_mis_secciones"
+              style={{
+                backgroundColor: '#e6f4ea',
+                color: '#137333',
+                border: '1px solid #a8dab5'
+              }}
+              onClick={() => openDrawer('contacts', waState.sectionId || activeSectionId)}
+              title="Ver progreso del envío automático de WhatsApp"
+            >
+              <MaterialIcon name="rayo" size={16} />
+              <span>
+                {waState.status === 'waiting_qr'
+                  ? 'Escanear QR'
+                  : waState.status === 'paused'
+                  ? `Pausado ${waState.sentCount}/${waState.total}`
+                  : `Enviando ${waState.currentIndex}/${waState.total}`}
+              </span>
+            </button>
+          )}
+
           {/* Botón directo al Visor de Archivos Excel locales */}
           <button
             type="button"
@@ -1881,6 +2253,616 @@ export default function App() {
               </div>
             </div>
 
+            {/* ============================================================== */}
+            {/* PANEL DE ENVÍO AUTOMÁTICO PAUSADO POR WHATSAPP WEB             */}
+            {/* ============================================================== */}
+            {(() => {
+              const pendingTargetCount = activeContacts.filter(
+                (c) =>
+                  !c.contacted &&
+                  c.lastSendStatus !== 'invalid' &&
+                  (c.phone || c.whatsappPhone)
+              ).length;
+              const filteredTargetCount = filteredContacts.filter(
+                (c) => c.phone || c.whatsappPhone
+              ).length;
+              const selectedTargetCount =
+                waScope === 'pendientes' ? pendingTargetCount : filteredTargetCount;
+              const campaignPct =
+                waState.total > 0
+                  ? Math.min(
+                      100,
+                      Math.round(
+                        ((waState.sentCount + waState.invalidCount + waState.failedCount) /
+                          waState.total) *
+                          100
+                      )
+                    )
+                  : 0;
+
+              const statusBadge =
+                waState.status === 'waiting_qr'
+                  ? { bg: '#fef7e0', color: '#7a4a00', text: 'Escaneá el QR' }
+                  : waState.isConnected || isWaCampaignActive
+                  ? { bg: '#e6f4ea', color: '#137333', text: 'WhatsApp conectado' }
+                  : { bg: '#f1f3f4', color: '#5f6368', text: 'Desconectado' };
+
+              return (
+                <div
+                  className="rounded-[20px] p-3.5 mb-3"
+                  style={{
+                    backgroundColor: isWaCampaignActive ? '#f4fbf6' : '#f8f9fa',
+                    border: isWaCampaignActive ? '1px solid #a8dab5' : '1px solid #dadce0'
+                  }}
+                >
+                  {/* Cabecera del módulo de envío automático */}
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="flex items-center justify-center rounded-full"
+                        style={{
+                          width: '28px',
+                          height: '28px',
+                          backgroundColor: '#e6f4ea',
+                          color: '#137333'
+                        }}
+                      >
+                        <MaterialIcon name="rayo" size={16} />
+                      </span>
+                      <div>
+                        <div style={{ fontSize: '14px', fontWeight: 600, color: '#1f1f1f' }}>
+                          Envío automático por WhatsApp
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <span
+                            className="px-2 py-0.5 rounded-full text-[11px] font-medium"
+                            style={{
+                              backgroundColor: statusBadge.bg,
+                              color: statusBadge.color
+                            }}
+                          >
+                            ● {statusBadge.text}
+                          </span>
+                          <span style={{ fontSize: '11px', color: '#5f6368' }}>
+                            Se marcan contactados automáticamente
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {!isWaCampaignActive && (
+                        <button
+                          type="button"
+                          onClick={() => setWaShowAutoConfig((p) => !p)}
+                          className="px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer"
+                          style={{
+                            backgroundColor: '#ffffff',
+                            color: '#3c4043',
+                            border: '1px solid #dadce0'
+                          }}
+                        >
+                          {waShowAutoConfig ? 'Ocultar' : 'Configurar'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {waErrorBanner && (
+                    <div
+                      className="mt-2.5 px-3 py-2 rounded-[12px] flex items-center justify-between gap-2"
+                      style={{
+                        backgroundColor: '#fce8e6',
+                        color: '#c5221f',
+                        fontSize: '12px'
+                      }}
+                    >
+                      <span>{waErrorBanner}</span>
+                      <button
+                        type="button"
+                        onClick={() => setWaErrorBanner(null)}
+                        className="border-none bg-transparent cursor-pointer"
+                        style={{ color: '#c5221f', fontWeight: 600 }}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  )}
+
+                  {/* ESTADO ACTIVO: Campaña corriendo, esperando QR o pausada */}
+                  {isWaCampaignActive ? (
+                    <div className="mt-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span style={{ fontWeight: 500, color: '#1f1f1f' }}>
+                          {waState.status === 'waiting_qr'
+                            ? 'Escaneá el código QR en la ventana de WhatsApp Web que se abrió…'
+                            : waState.status === 'paused'
+                            ? 'Envío pausado'
+                            : waState.countdownSeconds > 0
+                            ? `Pausa natural anti-bloqueo: próximo contacto en ${waState.countdownSeconds}s…`
+                            : waState.currentContact
+                            ? `Enviando a ${waState.currentContact.name}${
+                                waState.currentContact.totalSteps > 1
+                                  ? ` (msj ${waState.currentContact.stepIndex}/${waState.currentContact.totalSteps})`
+                                  : ''
+                              }…`
+                            : 'Abriendo WhatsApp Web…'}
+                        </span>
+                        <span style={{ fontWeight: 600, color: '#137333', flexShrink: 0 }}>
+                          {waState.sentCount + waState.invalidCount + waState.failedCount}/
+                          {waState.total}
+                        </span>
+                      </div>
+
+                      <div
+                        className="w-full overflow-hidden"
+                        style={{
+                          height: '6px',
+                          borderRadius: '6px',
+                          backgroundColor: '#dcefe0'
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: `${Math.max(4, campaignPct)}%`,
+                            height: '100%',
+                            borderRadius: '6px',
+                            backgroundColor: '#1e8e3e',
+                            transition: 'width 0.35s cubic-bezier(.2,.9,.2,1)'
+                          }}
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-3 text-xs" style={{ color: '#3c4043' }}>
+                          <span style={{ color: '#137333', fontWeight: 500 }}>
+                            ✓ {waState.sentCount} enviados
+                          </span>
+                          {waState.invalidCount > 0 && (
+                            <span style={{ color: '#b06000', fontWeight: 500 }}>
+                              ✕ {waState.invalidCount} sin WA
+                            </span>
+                          )}
+                          {waState.failedCount > 0 && (
+                            <span style={{ color: '#c5221f', fontWeight: 500 }}>
+                              ! {waState.failedCount} error
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          {waState.status === 'paused' ? (
+                            <button
+                              type="button"
+                              onClick={handleResumeAutoCampaign}
+                              className="btn-primary"
+                              style={{
+                                height: '32px',
+                                padding: '0 12px',
+                                fontSize: '12px',
+                                backgroundColor: '#1e8e3e'
+                              }}
+                            >
+                              <MaterialIcon name="play" size={14} />
+                              <span>Reanudar</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={handlePauseAutoCampaign}
+                              className="btn-tonal"
+                              style={{ height: '32px', padding: '0 12px', fontSize: '12px' }}
+                            >
+                              <MaterialIcon name="pausa" size={14} />
+                              <span>Pausar</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={handleStopAutoCampaign}
+                            className="px-3 rounded-full text-xs font-medium cursor-pointer"
+                            style={{
+                              height: '32px',
+                              backgroundColor: '#fce8e6',
+                              color: '#c5221f',
+                              border: '1px solid #f6c7c4'
+                            }}
+                          >
+                            Detener
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setWaShowLogs((p) => !p)}
+                            className="px-2.5 rounded-full text-xs cursor-pointer"
+                            style={{
+                              height: '32px',
+                              backgroundColor: '#ffffff',
+                              color: '#5f6368',
+                              border: '1px solid #dadce0'
+                            }}
+                          >
+                            {waShowLogs ? 'Ocultar log' : 'Ver log'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {waShowLogs && waState.logs?.length > 0 && (
+                        <div
+                          className="rounded-[12px] p-2.5 max-h-28 overflow-y-auto space-y-1 text-[11px]"
+                          style={{
+                            backgroundColor: '#ffffff',
+                            border: '1px solid #e8eaed',
+                            color: '#3c4043'
+                          }}
+                        >
+                          {[...waState.logs].reverse().slice(0, 12).map((entry, idx) => (
+                            <div key={idx}>
+                              <span style={{ color: '#70757a', marginRight: '6px' }}>
+                                [{entry.time}]
+                              </span>
+                              <span
+                                style={{
+                                  color:
+                                    entry.level === 'success'
+                                      ? '#137333'
+                                      : entry.level === 'warn'
+                                      ? '#b06000'
+                                      : entry.level === 'error'
+                                      ? '#c5221f'
+                                      : '#3c4043'
+                                }}
+                              >
+                                {entry.message}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    /* ESTADO CONFIGURABLE: Cuenta, secuencia de mensajes, ritmo y botón iniciar */
+                    waShowAutoConfig && (
+                      <div className="mt-3 space-y-3">
+                        {/* 1. Selector de cuenta de WhatsApp */}
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span style={{ fontSize: '12px', fontWeight: 500, color: '#5f6368' }}>
+                              Cuenta:
+                            </span>
+                            <select
+                              value={activeWhatsappAccount}
+                              onChange={(e) => handleSelectWhatsappAccount(e.target.value)}
+                              aria-label="Cuenta de WhatsApp a utilizar"
+                              className="px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: '#ffffff',
+                                color: '#1f1f1f',
+                                border: '1px solid #dadce0',
+                                fontFamily: 'inherit'
+                              }}
+                            >
+                              {whatsappAccounts.map((acc) => (
+                                <option key={acc.id} value={acc.id}>
+                                  {acc.name}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={handleAddWhatsappAccount}
+                              className="px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: '#ffffff',
+                                color: '#1a73e8',
+                                border: '1px solid #d2e3fc'
+                              }}
+                              title="Agregar otro perfil de WhatsApp (ej. Ventas o Personal)"
+                            >
+                              + Otra cuenta
+                            </button>
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={waBusyAction}
+                              onClick={() => handleConnectWhatsApp(activeWhatsappAccount)}
+                              className="px-3 py-1 rounded-full text-xs font-medium cursor-pointer disabled:opacity-50"
+                              style={{
+                                backgroundColor: '#e8f0fe',
+                                color: '#174ea6',
+                                border: '1px solid #d2e3fc'
+                              }}
+                            >
+                              {waState.isBrowserOpen ? 'Ver WhatsApp Web' : 'Abrir WhatsApp Web'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={waBusyAction}
+                              onClick={() => handleDisconnectWhatsApp(true)}
+                              className="px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer disabled:opacity-50"
+                              style={{
+                                backgroundColor: '#ffffff',
+                                color: '#5f6368',
+                                border: '1px solid #dadce0'
+                              }}
+                              title="Cierra esta sesión para vincular otro número con QR"
+                            >
+                              Cambiar QR
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* 2. Presets rápidos + secuencia de mensajes (ej. Mensaje 1: Hola -> Mensaje 2: Buenas tardes) */}
+                        <div
+                          className="rounded-[14px] p-2.5 space-y-2"
+                          style={{ backgroundColor: '#ffffff', border: '1px solid #e8eaed' }}
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span style={{ fontSize: '12px', fontWeight: 500, color: '#3c4043' }}>
+                              Mensajes a enviar a cada contacto ({whatsappMessages.length})
+                            </span>
+                            <div className="flex flex-wrap gap-1">
+                              {MESSAGE_PRESETS.map((preset) => (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  onClick={() => handleApplyMessagePreset(preset)}
+                                  className="px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
+                                  style={{
+                                    backgroundColor: '#f1f3f4',
+                                    color: '#3c4043',
+                                    border: '1px solid #dadce0'
+                                  }}
+                                >
+                                  {preset.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            {whatsappMessages.map((msgText, mIdx) => (
+                              <div key={mIdx} className="flex items-center gap-1.5">
+                                <span
+                                  className="flex items-center justify-center rounded-full text-[11px] font-semibold flex-shrink-0"
+                                  style={{
+                                    width: '22px',
+                                    height: '22px',
+                                    backgroundColor: '#e6f4ea',
+                                    color: '#137333'
+                                  }}
+                                >
+                                  {mIdx + 1}
+                                </span>
+                                <input
+                                  type="text"
+                                  value={msgText}
+                                  onChange={(e) => {
+                                    const next = [...whatsappMessages];
+                                    next[mIdx] = e.target.value;
+                                    setWhatsappMessages(next);
+                                  }}
+                                  onBlur={() => updateMessageSequence(whatsappMessages)}
+                                  placeholder={
+                                    mIdx === 0
+                                      ? 'Ej: Hola'
+                                      : 'Ej: Buenas tardes, ¿cómo están? (o usa {nombre}, {lugar})'
+                                  }
+                                  className="flex-1 px-3 py-1.5 rounded-[12px] text-xs"
+                                  style={{
+                                    border: '1px solid #dadce0',
+                                    color: '#1f1f1f',
+                                    fontFamily: 'inherit'
+                                  }}
+                                />
+                                {whatsappMessages.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = whatsappMessages.filter((_, idx) => idx !== mIdx);
+                                      updateMessageSequence(next);
+                                    }}
+                                    className="border-none bg-transparent cursor-pointer px-1"
+                                    style={{ color: '#5f6368', fontSize: '13px' }}
+                                    title="Quitar este mensaje"
+                                  >
+                                    ✕
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => updateMessageSequence([...whatsappMessages, ''])}
+                              className="border-none bg-transparent cursor-pointer text-xs font-medium"
+                              style={{ color: '#1a73e8', padding: 0 }}
+                            >
+                              + Agregar otro mensaje en secuencia
+                            </button>
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {['{nombre}', '{rubro}', '{lugar}'].map((tag) => (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  onClick={() => {
+                                    const next = [...whatsappMessages];
+                                    const lastIdx = next.length - 1;
+                                    next[lastIdx] = `${next[lastIdx] || ''}${
+                                      next[lastIdx] ? ' ' : ''
+                                    }${tag}`;
+                                    updateMessageSequence(next);
+                                  }}
+                                  className="px-2 py-0.5 rounded-full text-[11px] cursor-pointer"
+                                  style={{
+                                    backgroundColor: '#e8f0fe',
+                                    color: '#174ea6',
+                                    border: 'none'
+                                  }}
+                                  title={`Insertar ${tag} en el último mensaje`}
+                                >
+                                  +{tag}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* 3. Ritmo pausado (anti-bloqueo) + Alcance */}
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <span style={{ fontSize: '11px', color: '#5f6368', marginRight: '2px' }}>
+                              Pausa:
+                            </span>
+                            {Object.entries(DELAY_PRESETS).map(([key, info]) => (
+                              <button
+                                key={key}
+                                type="button"
+                                onClick={() => setWaDelayPreset(key)}
+                                className="px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                                style={
+                                  waDelayPreset === key
+                                    ? {
+                                        backgroundColor: '#e8f0fe',
+                                        color: '#174ea6',
+                                        border: '1px solid #d2e3fc'
+                                      }
+                                    : {
+                                        backgroundColor: '#ffffff',
+                                        color: '#3c4043',
+                                        border: '1px solid #dadce0'
+                                      }
+                                }
+                              >
+                                {info.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setWaScope('pendientes')}
+                              className="px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                              style={
+                                waScope === 'pendientes'
+                                  ? {
+                                      backgroundColor: '#e6f4ea',
+                                      color: '#137333',
+                                      border: '1px solid #a8dab5'
+                                    }
+                                  : {
+                                      backgroundColor: '#ffffff',
+                                      color: '#3c4043',
+                                      border: '1px solid #dadce0'
+                                    }
+                              }
+                            >
+                              Pendientes ({pendingTargetCount})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setWaScope('filtrados')}
+                              className="px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
+                              style={
+                                waScope === 'filtrados'
+                                  ? {
+                                      backgroundColor: '#e6f4ea',
+                                      color: '#137333',
+                                      border: '1px solid #a8dab5'
+                                    }
+                                  : {
+                                      backgroundColor: '#ffffff',
+                                      color: '#3c4043',
+                                      border: '1px solid #dadce0'
+                                    }
+                              }
+                            >
+                              Filtrados ({filteredTargetCount})
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* 4. Botón principal para iniciar envío automático pausado */}
+                        <button
+                          type="button"
+                          disabled={waBusyAction || selectedTargetCount === 0}
+                          onClick={handleStartAutoCampaign}
+                          className="btn-primary w-full disabled:opacity-50"
+                          style={{
+                            height: '42px',
+                            backgroundColor: '#1e8e3e',
+                            fontSize: '14px'
+                          }}
+                        >
+                          <MaterialIcon name="enviar" size={17} />
+                          <span>
+                            {selectedTargetCount > 0
+                              ? `Enviar automático a ${selectedTargetCount} ${
+                                  selectedTargetCount === 1 ? 'contacto' : 'contactos'
+                                }`
+                              : 'No hay contactos pendientes con teléfono'}
+                          </span>
+                        </button>
+
+                        {/* Resumen si acaba de terminar una campaña */}
+                        {(waState.status === 'completed' || waState.status === 'stopped') &&
+                          waState.total > 0 && (
+                            <div
+                              className="px-3 py-1.5 rounded-[12px] flex items-center justify-between text-xs"
+                              style={{
+                                backgroundColor: '#e6f4ea',
+                                color: '#137333'
+                              }}
+                            >
+                              <span>
+                                Último envío: <strong>{waState.sentCount}</strong> enviados
+                                {waState.invalidCount > 0
+                                  ? ` · ${waState.invalidCount} sin WhatsApp`
+                                  : ''}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setWaShowLogs((p) => !p)}
+                                className="border-none bg-transparent cursor-pointer text-xs font-medium"
+                                style={{ color: '#137333' }}
+                              >
+                                {waShowLogs ? 'Ocultar log' : 'Ver log'}
+                              </button>
+                            </div>
+                          )}
+
+                        {waShowLogs && waState.logs?.length > 0 && (
+                          <div
+                            className="rounded-[12px] p-2.5 max-h-28 overflow-y-auto space-y-1 text-[11px]"
+                            style={{
+                              backgroundColor: '#ffffff',
+                              border: '1px solid #e8eaed',
+                              color: '#3c4043'
+                            }}
+                          >
+                            {[...waState.logs].reverse().slice(0, 12).map((entry, idx) => (
+                              <div key={idx}>
+                                <span style={{ color: '#70757a', marginRight: '6px' }}>
+                                  [{entry.time}]
+                                </span>
+                                <span>{entry.message}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Buscador interno y chips de filtro */}
             <div className="space-y-2.5 mb-3">
               <div
@@ -1962,8 +2944,12 @@ export default function App() {
                   const avatar = AVATAR_PALETTE[idx % AVATAR_PALETTE.length];
                   const initial = (contact.name || 'C').trim().charAt(0).toUpperCase();
                   const waUrl = buildWhatsAppUrl(contact);
+                  const previewSequence = buildWhatsAppSequence(contact);
                   const previewMsg = buildWhatsAppMessage(contact);
                   const isEditingMsg = editingContactMsgId === contact.id;
+                  const isCurrentlySending =
+                    waState.currentContact?.contactId === contact.id ||
+                    waSendingOneId === contact.id;
 
                   let presenceKey = contact.digitalStatus || 'sin_web';
                   if (!DIGITAL_PRESENCE_TAGS[presenceKey]) {
@@ -1984,10 +2970,16 @@ export default function App() {
                       key={contact.id || idx}
                       className="rounded-[20px] p-4 transition-colors"
                       style={{
-                        border: contact.contacted
+                        border: isCurrentlySending
+                          ? '2px solid #1e8e3e'
+                          : contact.contacted
                           ? '1px solid #a8dab5'
                           : '1px solid #e8eaed',
-                        backgroundColor: contact.contacted ? '#f6fbf7' : '#ffffff'
+                        backgroundColor: isCurrentlySending
+                          ? '#effaf2'
+                          : contact.contacted
+                          ? '#f6fbf7'
+                          : '#ffffff'
                       }}
                     >
                       <div className="flex items-start justify-between gap-2 mb-3">
@@ -2022,6 +3014,22 @@ export default function App() {
                               >
                                 {badge.etiqueta}
                               </span>
+                              {isCurrentlySending && (
+                                <span
+                                  className="presence-badge"
+                                  style={{ backgroundColor: '#1e8e3e', color: '#ffffff' }}
+                                >
+                                  ⚡ Enviando…
+                                </span>
+                              )}
+                              {!isCurrentlySending && contact.lastSendStatus === 'invalid' && (
+                                <span
+                                  className="presence-badge"
+                                  style={{ backgroundColor: '#fce8e6', color: '#c5221f' }}
+                                >
+                                  Sin WhatsApp
+                                </span>
+                              )}
                             </div>
                             <div
                               className="truncate"
@@ -2255,7 +3263,9 @@ export default function App() {
                       >
                         <div className="flex items-center justify-between mb-1">
                           <span style={{ fontSize: '11px', fontWeight: 500, color: '#5f6368' }}>
-                            Mensaje de WhatsApp
+                            {previewSequence.length > 1
+                              ? `Secuencia de WhatsApp (${previewSequence.length} mensajes)`
+                              : 'Mensaje de WhatsApp'}
                           </span>
                           <button
                             type="button"
@@ -2265,49 +3275,87 @@ export default function App() {
                             className="border-none bg-transparent cursor-pointer"
                             style={{ fontSize: '12px', fontWeight: 500, color: '#1a73e8' }}
                           >
-                            {isEditingMsg ? 'Listo' : 'Editar texto'}
+                            {isEditingMsg ? 'Listo' : 'Personalizar'}
                           </button>
                         </div>
                         {isEditingMsg ? (
-                          <textarea
-                            rows={2}
-                            value={previewMsg}
-                            onChange={(e) =>
-                              setCustomMessages((prev) => ({
-                                ...prev,
-                                [contact.id]: e.target.value
-                              }))
-                            }
-                            className="w-full rounded-lg p-2 text-xs"
-                            style={{ border: '1px solid #1a73e8', color: '#1f1f1f' }}
-                          />
+                          <div className="space-y-1">
+                            <textarea
+                              rows={3}
+                              value={
+                                customMessages[contact.id] !== undefined
+                                  ? customMessages[contact.id]
+                                  : previewSequence.join('\n---\n')
+                              }
+                              onChange={(e) =>
+                                setCustomMessages((prev) => ({
+                                  ...prev,
+                                  [contact.id]: e.target.value
+                                }))
+                              }
+                              className="w-full rounded-lg p-2 text-xs"
+                              style={{ border: '1px solid #1a73e8', color: '#1f1f1f' }}
+                            />
+                            <div style={{ fontSize: '11px', color: '#5f6368' }}>
+                              Tip: escribí <code>---</code> en una línea sola para dividir en 2 mensajes separados.
+                            </div>
+                          </div>
                         ) : (
-                          <div
-                            className="line-clamp-2"
-                            style={{ fontSize: '13px', color: '#3c4043' }}
-                          >
-                            {previewMsg}
+                          <div className="space-y-1">
+                            {previewSequence.map((bubble, bIdx) => (
+                              <div
+                                key={bIdx}
+                                className="flex items-start gap-1.5"
+                                style={{ fontSize: '13px', color: '#3c4043' }}
+                              >
+                                {previewSequence.length > 1 && (
+                                  <span
+                                    className="px-1.5 rounded-full text-[10px] font-semibold mt-0.5 flex-shrink-0"
+                                    style={{ backgroundColor: '#e6f4ea', color: '#137333' }}
+                                  >
+                                    {bIdx + 1}
+                                  </span>
+                                )}
+                                <span className="line-clamp-2">{bubble}</span>
+                              </div>
+                            ))}
                           </div>
                         )}
                       </div>
 
                       <div className="flex items-center gap-2">
                         {waUrl ? (
-                          <a
-                            href={waUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            onClick={() => {
-                              if (!contact.contacted) {
-                                handleToggleContacted(activeSection.id, contact, true);
-                              }
-                            }}
-                            className="btn-primary flex-1 no-underline"
-                            style={{ backgroundColor: '#1e8e3e' }}
-                          >
-                            <MaterialIcon name="chat" size={18} />
-                            <span>Enviar WhatsApp</span>
-                          </a>
+                          <>
+                            <button
+                              type="button"
+                              disabled={isWaCampaignActive || isCurrentlySending}
+                              onClick={() => handleAutoSendSingleContact(contact)}
+                              className="btn-primary flex-1 disabled:opacity-60"
+                              style={{ backgroundColor: '#1e8e3e' }}
+                              title="Abre WhatsApp Web y envía la secuencia automáticamente"
+                            >
+                              <MaterialIcon name="enviar" size={16} />
+                              <span>
+                                {isCurrentlySending ? 'Enviando…' : 'Auto-enviar'}
+                              </span>
+                            </button>
+
+                            <a
+                              href={waUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              onClick={() => {
+                                if (!contact.contacted) {
+                                  handleToggleContacted(activeSection.id, contact, true);
+                                }
+                              }}
+                              className="btn-tonal no-underline"
+                              style={{ padding: '0 12px', fontSize: '13px' }}
+                              title="Abrir chat manualmente en wa.me"
+                            >
+                              <MaterialIcon name="chat" size={16} />
+                            </a>
+                          </>
                         ) : (
                           <div
                             className="flex-1 flex items-center justify-center rounded-full"
@@ -2374,19 +3422,36 @@ export default function App() {
             </div>
 
             <p style={{ fontSize: '14px', color: '#5f6368', marginTop: 0 }}>
-              Personalizá la plantilla predeterminada para contactar a los comercios. Tocá una etiqueta para insertarla:
+              Configurá uno o varios mensajes en secuencia para cada contacto. Podés usar saludos cortos naturales (ej. <strong>Hola</strong> → <strong>Buenas tardes</strong>) o variables automáticas del comercio:
             </p>
 
-            <div className="flex flex-wrap gap-2 mb-3">
+            {/* Presets rápidos */}
+            <div className="flex flex-wrap gap-1.5 mb-3">
+              {MESSAGE_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className="suggestion-pill"
+                  onClick={() => handleApplyMessagePreset(preset)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Etiquetas automáticas */}
+            <div className="flex flex-wrap gap-1.5 mb-3">
               {['{nombre}', '{rubro}', '{lugar}', '{web}'].map((variable) => (
                 <button
                   key={variable}
                   type="button"
-                  className="suggestion-pill"
+                  className="px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer"
+                  style={{ backgroundColor: '#e8f0fe', color: '#174ea6', border: 'none' }}
                   onClick={() => {
-                    const updated = `${whatsappTemplate} ${variable}`;
-                    setWhatsappTemplate(updated);
-                    handleSaveSettings(updated, currentCountry.code);
+                    const next = [...whatsappMessages];
+                    const lastIdx = next.length - 1;
+                    next[lastIdx] = `${next[lastIdx] || ''}${next[lastIdx] ? ' ' : ''}${variable}`;
+                    updateMessageSequence(next);
                   }}
                 >
                   + {variable}
@@ -2394,20 +3459,61 @@ export default function App() {
               ))}
             </div>
 
-            <textarea
-              rows={5}
-              value={whatsappTemplate}
-              onChange={(e) => setWhatsappTemplate(e.target.value)}
-              onBlur={() => handleSaveSettings(whatsappTemplate, currentCountry.code)}
-              aria-label="Plantilla de mensaje de WhatsApp"
-              className="w-full rounded-[20px] p-4 text-sm mb-4"
-              style={{
-                border: '1px solid #dadce0',
-                backgroundColor: '#f8f9fa',
-                color: '#1f1f1f',
-                fontFamily: 'inherit'
-              }}
-            />
+            <div className="space-y-2.5 mb-4 flex-1 overflow-y-auto pr-1">
+              {whatsappMessages.map((msgText, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-[18px] p-3"
+                  style={{ backgroundColor: '#f8f9fa', border: '1px solid #dadce0' }}
+                >
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span style={{ fontSize: '12px', fontWeight: 600, color: '#137333' }}>
+                      Mensaje {idx + 1}
+                    </span>
+                    {whatsappMessages.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateMessageSequence(whatsappMessages.filter((_, i) => i !== idx))
+                        }
+                        className="border-none bg-transparent cursor-pointer text-xs"
+                        style={{ color: '#c5221f' }}
+                      >
+                        Quitar
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    rows={idx === 0 && whatsappMessages.length > 1 ? 2 : 3}
+                    value={msgText}
+                    onChange={(e) => {
+                      const next = [...whatsappMessages];
+                      next[idx] = e.target.value;
+                      setWhatsappMessages(next);
+                    }}
+                    onBlur={() => updateMessageSequence(whatsappMessages)}
+                    aria-label={`Mensaje ${idx + 1} de WhatsApp`}
+                    className="w-full rounded-[12px] p-2.5 text-sm"
+                    style={{
+                      border: '1px solid #dadce0',
+                      backgroundColor: '#ffffff',
+                      color: '#1f1f1f',
+                      fontFamily: 'inherit'
+                    }}
+                  />
+                </div>
+              ))}
+
+              <button
+                type="button"
+                className="btn-tonal w-full"
+                style={{ height: '40px' }}
+                onClick={() => updateMessageSequence([...whatsappMessages, ''])}
+              >
+                <MaterialIcon name="agregar" size={18} />
+                <span>Agregar otro mensaje en secuencia</span>
+              </button>
+            </div>
 
             <div className="flex items-center justify-between">
               <span style={{ fontSize: '13px', color: '#1e8e3e', fontWeight: 500 }}>
@@ -2417,8 +3523,8 @@ export default function App() {
                 type="button"
                 className="btn-primary"
                 onClick={() => {
-                  handleSaveSettings(whatsappTemplate, currentCountry.code);
-                  setDrawerView('sections');
+                  updateMessageSequence(whatsappMessages);
+                  setDrawerView(activeSection ? 'contacts' : 'sections');
                 }}
               >
                 Listo
