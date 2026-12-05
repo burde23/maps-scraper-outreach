@@ -128,7 +128,7 @@ export default function App() {
     { id: 'principal', name: 'Cuenta principal' }
   ]);
   const [activeWhatsappAccount, setActiveWhatsappAccount] = useState('principal');
-  const [waShowAutoConfig, setWaShowAutoConfig] = useState(true);
+  const [waShowAutoConfig, setWaShowAutoConfig] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
 
   // Visor de archivos Excel locales guardados en la carpeta excels/
@@ -1128,6 +1128,9 @@ export default function App() {
       fetchExcelFiles();
       setExcelPreview(null);
     }
+    if (view === 'contacts' || view === 'sections') {
+      setWaShowAutoConfig(false);
+    }
     setDrawerView(view);
     setDrawerOpen(true);
   };
@@ -1798,6 +1801,7 @@ export default function App() {
                       className="section-card"
                       onClick={() => {
                         setActiveSectionId(sec.id);
+                        setWaShowAutoConfig(false);
                         setDrawerView('contacts');
                       }}
                     >
@@ -2320,6 +2324,22 @@ export default function App() {
                   : waState.isConnected || isWaCampaignActive
                   ? { bg: '#e6f4ea', color: '#137333', text: 'WhatsApp conectado' }
                   : { bg: '#f1f3f4', color: '#5f6368', text: 'Desconectado' };
+
+              // Por defecto al abrir una sección aparece oculto: solo el botón con gradiente verde desde los contornos
+              if (!isWaCampaignActive && !waShowAutoConfig) {
+                return (
+                  <div className="mb-3">
+                    <button
+                      type="button"
+                      className="btn-wa-edge-gradient"
+                      onClick={() => setWaShowAutoConfig(true)}
+                    >
+                      <MaterialIcon name="rayo" size={18} />
+                      <span>Enviar WhatsApp automáticamente</span>
+                    </button>
+                  </div>
+                );
+              }
 
               return (
                 <div
