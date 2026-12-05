@@ -3,8 +3,11 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -16,8 +19,13 @@ namespace MapsScraperLauncher
         {
             Arrancando = 0,
             Listo = 1,
-            Error = 2
+            Error = 2,
+            Actualizando = 3
         }
+
+        private const string GitHubRepo = "burde23/maps-scraper-outreach";
+        private const string GitHubBranch = "main";
+        private const string GitHubCommitApiUrl = "https://api.github.com/repos/" + GitHubRepo + "/commits/" + GitHubBranch;
 
         private Process serverProcess;
         private string appDir;
@@ -25,10 +33,17 @@ namespace MapsScraperLauncher
 
         // Current State & Steps
         private ScreenState state = ScreenState.Arrancando;
-        private int currentStep = 1; // 1..4 (in Arrancando, steps < currentStep are complete, currentStep is active)
+        private int currentStep = 1; // 1..4
         private string subtituloArrancando = "Iniciando el servidor y el motor de Maps";
         private string errorSubtitle = "Otro programa usa el puerto 3005";
         private string errorDetails = "";
+
+        // GitHub Auto-Update Watcher State
+        private System.Windows.Forms.Timer updateCheckTimer;
+        private volatile bool isCheckingUpdate = false;
+        private volatile bool updateAvailable = false;
+        private string remoteCommitSha = "";
+        private double updateFoundTime = 0.0;
 
         // High-precision Timing & Animations
         private System.Windows.Forms.Timer animTimer;
@@ -40,20 +55,24 @@ namespace MapsScraperLauncher
         private static readonly Rectangle RectTopBar = new Rectangle(20, 16, 440, 24);
         private static readonly Rectangle RectRing = new Rectangle(204, 70, 72, 72);
         private static readonly Rectangle RectTitle = new Rectangle(0, 158, 480, 28);
-        private static readonly Rectangle RectSubtitle = new Rectangle(60, 188, 360, 20);
+        private static readonly Rectangle RectSubtitle = new Rectangle(40, 188, 400, 20);
         private static readonly Rectangle RectStepIndicator = new Rectangle(116, 248, 248, 4);
-        private static readonly Rectangle RectPrimaryBtn = new Rectangle(116, 224, 248, 52);
+        private static readonly Rectangle RectPrimaryBtnFull = new Rectangle(116, 224, 248, 52);
+        private static readonly Rectangle RectPrimaryBtnSplit = new Rectangle(40, 224, 194, 52);
+        private static readonly Rectangle RectUpdateBtn = new Rectangle(246, 224, 194, 52);
         private static readonly Rectangle RectSecondaryLeft = new Rectangle(62, 292, 172, 36);
         private static readonly Rectangle RectSecondaryRight = new Rectangle(246, 292, 172, 36);
 
-        // Interaction State (1 = Primary, 2 = Secondary Left, 3 = Secondary Right)
+        // Interaction State (1 = Primary, 2 = Secondary Left, 3 = Secondary Right, 4 = Update)
         private int hoveredBtn = 0;
         private int pressedBtn = 0;
         private int focusedBtn = 0; // Keyboard focus (Tab navigation)
         private float hoverPrimary = 0f;
+        private float hoverUpdate = 0f;
         private float hoverSecLeft = 0f;
         private float hoverSecRight = 0f;
         private float pressPrimary = 0f;
+        private float pressUpdate = 0f;
 
         // Color Tokens (Launcher v2 exact hex values)
         private static readonly Color ColBgBase = Color.FromArgb(253, 253, 255);              // #fdfdff
@@ -68,6 +87,8 @@ namespace MapsScraperLauncher
         private static readonly Color ColTonal = Color.FromArgb(232, 240, 254);               // #e8f0fe
         private static readonly Color ColOnTonal = Color.FromArgb(23, 78, 166);               // #174ea6
         private static readonly Color ColSuccess = Color.FromArgb(30, 142, 62);               // #1e8e3e
+        private static readonly Color ColSuccessHover = Color.FromArgb(24, 122, 53);          // #187a35
+        private static readonly Color ColSuccessPressed = Color.FromArgb(19, 101, 43);        // #13652b
         private static readonly Color ColSuccessPillText = Color.FromArgb(19, 115, 51);       // #137333
         private static readonly Color ColSuccessBg = Color.FromArgb(230, 244, 234);           // #e6f4ea
         private static readonly Color ColDangerBg = Color.FromArgb(252, 232, 230);            // #fce8e6
@@ -94,6 +115,16 @@ namespace MapsScraperLauncher
             this.MouseUp += OnFormMouseUp;
             this.MouseLeave += (s, e) => { hoveredBtn = 0; this.Cursor = Cursors.Default; };
             this.KeyDown += OnFormKeyDown;
+        }
+
+        private bool IsUpdateButtonVisible()
+        {
+            return updateAvailable && (state == ScreenState.Listo || state == ScreenState.Error);
+        }
+
+        private Rectangle GetActivePrimaryRect()
+        {
+            return IsUpdateButtonVisible() ? RectPrimaryBtnSplit : RectPrimaryBtnFull;
         }
 
         private void DetectPreferredFont()
@@ -138,6 +169,12 @@ namespace MapsScraperLauncher
             animTimer.Interval = 15; // ~66 FPS
             animTimer.Tick += OnAnimationTick;
             animTimer.Start();
+
+            // Check GitHub for new commits every 3 minutes while Launcher is open
+            updateCheckTimer = new System.Windows.Forms.Timer();
+            updateCheckTimer.Interval = 180000;
+            updateCheckTimer.Tick += (s, e) => TriggerGitHubUpdateCheck();
+            updateCheckTimer.Start();
         }
 
         private void SetFourColorRingIcon()
@@ -200,7 +237,7 @@ namespace MapsScraperLauncher
             }
             state = newState;
             stateChangeTime = clock.Elapsed.TotalSeconds;
-            if (state == ScreenState.Arrancando && focusedBtn == 1)
+            if ((state == ScreenState.Arrancando || state == ScreenState.Actualizando) && (focusedBtn == 1 || focusedBtn == 4))
             {
                 focusedBtn = 0;
             }
@@ -210,11 +247,15 @@ namespace MapsScraperLauncher
         private void OnAnimationTick(object sender, EventArgs e)
         {
             bool primaryAvailable = (state == ScreenState.Listo || state == ScreenState.Error);
+            bool updateBtnAvailable = IsUpdateButtonVisible();
+            bool secAvailable = (state != ScreenState.Actualizando);
 
             hoverPrimary = Lerp(hoverPrimary, (primaryAvailable && hoveredBtn == 1) ? 1f : 0f, 0.25f);
-            hoverSecLeft = Lerp(hoverSecLeft, (hoveredBtn == 2) ? 1f : 0f, 0.25f);
-            hoverSecRight = Lerp(hoverSecRight, (hoveredBtn == 3) ? 1f : 0f, 0.25f);
+            hoverUpdate = Lerp(hoverUpdate, (updateBtnAvailable && hoveredBtn == 4) ? 1f : 0f, 0.25f);
+            hoverSecLeft = Lerp(hoverSecLeft, (secAvailable && hoveredBtn == 2) ? 1f : 0f, 0.25f);
+            hoverSecRight = Lerp(hoverSecRight, (secAvailable && hoveredBtn == 3) ? 1f : 0f, 0.25f);
             pressPrimary = Lerp(pressPrimary, (primaryAvailable && pressedBtn == 1) ? 1f : 0f, 0.35f);
+            pressUpdate = Lerp(pressUpdate, (updateBtnAvailable && pressedBtn == 4) ? 1f : 0f, 0.35f);
 
             this.Invalidate();
         }
@@ -228,7 +269,6 @@ namespace MapsScraperLauncher
         private float CubicBezier02_09_02_1(float t)
         {
             t = Math.Max(0f, Math.Min(1f, t));
-            // Solve parametric cubic bezier for x1=0.2, y1=0.9, x2=0.2, y2=1.0 via 5 Newton-Raphson steps
             float u = t;
             for (int i = 0; i < 5; i++)
             {
@@ -247,12 +287,16 @@ namespace MapsScraperLauncher
         {
             int newHover = 0;
             bool primaryVisible = (state == ScreenState.Listo || state == ScreenState.Error);
+            bool updateVisible = IsUpdateButtonVisible();
+            bool secVisible = (state != ScreenState.Actualizando);
 
-            if (primaryVisible && RectPrimaryBtn.Contains(e.Location))
+            if (primaryVisible && GetActivePrimaryRect().Contains(e.Location))
                 newHover = 1;
-            else if (RectSecondaryLeft.Contains(e.Location))
+            else if (updateVisible && RectUpdateBtn.Contains(e.Location))
+                newHover = 4;
+            else if (secVisible && RectSecondaryLeft.Contains(e.Location))
                 newHover = 2;
-            else if (RectSecondaryRight.Contains(e.Location))
+            else if (secVisible && RectSecondaryRight.Contains(e.Location))
                 newHover = 3;
 
             if (newHover != hoveredBtn)
@@ -283,21 +327,28 @@ namespace MapsScraperLauncher
 
         private void OnFormKeyDown(object sender, KeyEventArgs e)
         {
+            if (state == ScreenState.Actualizando) return;
+
             bool primaryVisible = (state == ScreenState.Listo || state == ScreenState.Error);
+            bool updateVisible = IsUpdateButtonVisible();
 
             if (e.KeyCode == Keys.Tab)
             {
-                int minBtn = primaryVisible ? 1 : 2;
-                if (e.Shift)
-                {
-                    focusedBtn--;
-                    if (focusedBtn < minBtn) focusedBtn = 3;
-                }
+                int[] order;
+                if (primaryVisible && updateVisible)
+                    order = new int[] { 1, 4, 2, 3 };
+                else if (primaryVisible)
+                    order = new int[] { 1, 2, 3 };
                 else
-                {
-                    focusedBtn++;
-                    if (focusedBtn < minBtn || focusedBtn > 3) focusedBtn = minBtn;
-                }
+                    order = new int[] { 2, 3 };
+
+                int idx = Array.IndexOf(order, focusedBtn);
+                if (e.Shift)
+                    idx = (idx <= 0) ? order.Length - 1 : idx - 1;
+                else
+                    idx = (idx < 0 || idx >= order.Length - 1) ? 0 : idx + 1;
+
+                focusedBtn = order[idx];
                 e.Handled = true;
                 this.Invalidate();
             }
@@ -325,6 +376,13 @@ namespace MapsScraperLauncher
                     RetryStartup();
                 }
             }
+            else if (btnId == 4)
+            {
+                if (IsUpdateButtonVisible())
+                {
+                    StartAutoUpdate();
+                }
+            }
             else if (btnId == 2)
             {
                 if (state == ScreenState.Error)
@@ -344,7 +402,6 @@ namespace MapsScraperLauncher
                 }
                 else
                 {
-                    // Both "Cancelar" (in Arrancando) and "Apagar servidor" (in Listo)
                     this.Close();
                 }
             }
@@ -377,6 +434,263 @@ namespace MapsScraperLauncher
             catch { }
         }
 
+        // ====================================================================
+        // GITHUB COMMIT WATCHER & 1-CLICK AUTO-UPDATER
+        // ====================================================================
+        private void TriggerGitHubUpdateCheck()
+        {
+            if (isCheckingUpdate || state == ScreenState.Actualizando) return;
+            isCheckingUpdate = true;
+            ThreadPool.QueueUserWorkItem(_ => CheckGitHubUpdateWorker());
+        }
+
+        private string GetLocalInstalledSha()
+        {
+            // 1. If this PC is a git clone, read exact local HEAD commit SHA from .git
+            try
+            {
+                string gitDir = Path.Combine(appDir, ".git");
+                string headFile = Path.Combine(gitDir, "HEAD");
+                if (File.Exists(headFile))
+                {
+                    string headContent = File.ReadAllText(headFile).Trim();
+                    if (headContent.StartsWith("ref:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string refRel = headContent.Substring(4).Trim().Replace('/', Path.DirectorySeparatorChar);
+                        string refFile = Path.Combine(gitDir, refRel);
+                        if (File.Exists(refFile))
+                        {
+                            string sha = File.ReadAllText(refFile).Trim();
+                            if (sha.Length == 40) return sha;
+                        }
+                        string packedRefs = Path.Combine(gitDir, "packed-refs");
+                        string refName = headContent.Substring(4).Trim();
+                        if (File.Exists(packedRefs))
+                        {
+                            string[] lines = File.ReadAllLines(packedRefs);
+                            foreach (string line in lines)
+                            {
+                                if (line.EndsWith(" " + refName, StringComparison.Ordinal) && line.Length >= 40)
+                                {
+                                    return line.Substring(0, 40).Trim();
+                                }
+                            }
+                        }
+                    }
+                    else if (headContent.Length == 40)
+                    {
+                        return headContent;
+                    }
+                }
+            }
+            catch { }
+
+            // 2. Otherwise read local version marker saved by installer / updater
+            try
+            {
+                string versionFile = Path.Combine(appDir, "data", "version.txt");
+                if (File.Exists(versionFile))
+                {
+                    string sha = File.ReadAllText(versionFile).Trim();
+                    if (sha.Length >= 7) return sha;
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        private void SaveLocalVersionSha(string sha)
+        {
+            if (string.IsNullOrEmpty(sha)) return;
+            try
+            {
+                string dataDir = Path.Combine(appDir, "data");
+                if (!Directory.Exists(dataDir)) Directory.CreateDirectory(dataDir);
+                File.WriteAllText(Path.Combine(dataDir, "version.txt"), sha.Trim());
+            }
+            catch { }
+        }
+
+        private void CheckGitHubUpdateWorker()
+        {
+            try
+            {
+                // Ensure TLS 1.2 is enabled on .NET Framework 4.x for GitHub API
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(GitHubCommitApiUrl);
+                req.Method = "GET";
+                req.UserAgent = "MapsScraperLauncher/2.0";
+                req.Accept = "application/vnd.github.v3+json";
+                req.Timeout = 8000;
+                req.ReadWriteTimeout = 8000;
+
+                string json;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
+                {
+                    json = sr.ReadToEnd();
+                }
+
+                if (string.IsNullOrEmpty(json)) return;
+
+                Match shaMatch = Regex.Match(json, "\"sha\"\\s*:\\s*\"([0-9a-fA-F]{40})\"");
+                if (!shaMatch.Success) return;
+
+                string remoteSha = shaMatch.Groups[1].Value.ToLowerInvariant();
+                string localSha = GetLocalInstalledSha();
+
+                bool hasNewCommit = false;
+                if (!string.IsNullOrEmpty(localSha))
+                {
+                    hasNewCommit = !remoteSha.StartsWith(localSha.ToLowerInvariant(), StringComparison.OrdinalIgnoreCase)
+                        && !localSha.ToLowerInvariant().StartsWith(remoteSha, StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    // Fresh .zip install without data/version.txt yet: compare commit timestamp with exe write time
+                    Match dateMatch = Regex.Match(json, "\"date\"\\s*:\\s*\"([0-9\\-T:]+Z)\"");
+                    DateTime remoteDateUtc;
+                    if (dateMatch.Success && DateTime.TryParse(
+                        dateMatch.Groups[1].Value,
+                        CultureInfo.InvariantCulture,
+                        DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
+                        out remoteDateUtc))
+                    {
+                        DateTime localExeUtc = File.GetLastWriteTimeUtc(Application.ExecutablePath);
+                        if (remoteDateUtc > localExeUtc.AddMinutes(3))
+                        {
+                            hasNewCommit = true;
+                        }
+                        else
+                        {
+                            // Store baseline SHA so the very next commit pushed to GitHub triggers the Update button
+                            SaveLocalVersionSha(remoteSha);
+                        }
+                    }
+                    else
+                    {
+                        SaveLocalVersionSha(remoteSha);
+                    }
+                }
+
+                if (hasNewCommit)
+                {
+                    bool wasAlreadyAvailable = updateAvailable;
+                    remoteCommitSha = remoteSha;
+                    updateAvailable = true;
+                    if (!wasAlreadyAvailable && clock != null)
+                    {
+                        updateFoundTime = clock.Elapsed.TotalSeconds;
+                    }
+                }
+                else
+                {
+                    updateAvailable = false;
+                    remoteCommitSha = remoteSha;
+                }
+            }
+            catch
+            {
+                // Offline or GitHub rate-limited: fail silently without disrupting Launcher
+            }
+            finally
+            {
+                isCheckingUpdate = false;
+            }
+        }
+
+        private void StartAutoUpdate()
+        {
+            if (state == ScreenState.Actualizando) return;
+            currentStep = 1;
+            subtituloArrancando = "Preparando actualización desde GitHub...";
+            TransitionToState(ScreenState.Actualizando);
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    if (updateCheckTimer != null) updateCheckTimer.Stop();
+
+                    // Stop local Node server cleanly before replacing files
+                    StopServerProcess();
+                    KillPort3005NodeProcess();
+
+                    SetStartupStep(2, "Lanzando actualizador automático...");
+                    Thread.Sleep(350);
+
+                    string updaterBat = Path.Combine(appDir, "Actualizar_App.bat");
+                    if (File.Exists(updaterBat))
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"\"" + updaterBat + "\" --auto\"")
+                        {
+                            WorkingDirectory = appDir,
+                            UseShellExecute = true,
+                            WindowStyle = ProcessWindowStyle.Normal
+                        };
+                        Process.Start(psi);
+                    }
+                    else
+                    {
+                        // Self-contained PowerShell fallback if Actualizar_App.bat was missing
+                        string psCmd =
+                            "$ProgressPreference='SilentlyContinue'; " +
+                            "Start-Sleep -Seconds 1; " +
+                            "Invoke-WebRequest -Uri 'https://github.com/" + GitHubRepo + "/archive/refs/heads/" + GitHubBranch + ".zip' -OutFile '_update.zip'; " +
+                            "Expand-Archive -Path '_update.zip' -DestinationPath '_update_tmp' -Force; " +
+                            "Get-ChildItem -Path '_update_tmp\\maps-scraper-outreach-main' | Where-Object { $_.Name -notin @('data','excels','node_modules') } | Copy-Item -Destination '.' -Recurse -Force; " +
+                            "Remove-Item '_update.zip' -Force -ErrorAction SilentlyContinue; " +
+                            "Remove-Item '_update_tmp' -Recurse -Force -ErrorAction SilentlyContinue; " +
+                            "if (-not (Test-Path 'data')) { New-Item -ItemType Directory -Path 'data' | Out-Null }; " +
+                            "Set-Content -Path 'data\\version.txt' -Value '" + (remoteCommitSha ?? "") + "'; " +
+                            "Start-Process -FilePath '.\\MapsScraperOutreach.exe'";
+
+                        ProcessStartInfo psiPs = new ProcessStartInfo(
+                            "powershell.exe",
+                            "-NoProfile -ExecutionPolicy Bypass -Command \"" + psCmd + "\""
+                        )
+                        {
+                            WorkingDirectory = appDir,
+                            UseShellExecute = true,
+                            WindowStyle = ProcessWindowStyle.Normal
+                        };
+                        Process.Start(psiPs);
+                    }
+
+                    // Exit Launcher so the updater can replace MapsScraperOutreach.exe and relaunch it
+                    Thread.Sleep(250);
+                    this.BeginInvoke(new Action(() => this.Close()));
+                }
+                catch (Exception ex)
+                {
+                    errorSubtitle = "No se pudo iniciar la actualización";
+                    errorDetails = ex.ToString();
+                    TransitionToState(ScreenState.Error);
+                }
+            });
+        }
+
+        private void KillPort3005NodeProcess()
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(
+                    "powershell.exe",
+                    "-NoProfile -ExecutionPolicy Bypass -Command \"Get-NetTCPConnection -LocalPort " + port + " -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }\""
+                )
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                Process p = Process.Start(psi);
+                if (p != null) p.WaitForExit(2500);
+            }
+            catch { }
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
@@ -405,23 +719,29 @@ namespace MapsScraperLauncher
             // 3. Center Ring (left: 204, top: 70, width: 72, height: 72)
             DrawCenterRing(g, now, elapsedInState);
 
-            // 4. Title (top: 158, height: 28) & Subtitle (left: 60, right: 60, top: 188, height: 20)
+            // 4. Title (top: 158, height: 28) & Subtitle (left: 40, right: 40, top: 188, height: 20)
             DrawTitleAndSubtitle(g);
 
-            // 5. Action Zone:
-            //    - Arrancando -> Step Indicator (left: 116, top: 248, width: 248, height: 4)
-            //    - Listo / Error -> Primary Pill Button (left: 116, top: 224, width: 248, height: 52)
-            if (state == ScreenState.Arrancando)
+            // 5. Action Zone
+            if (state == ScreenState.Arrancando || state == ScreenState.Actualizando)
             {
                 DrawStepIndicator(g, now);
             }
             else
             {
                 DrawPrimaryButton(g, elapsedInState);
+                if (IsUpdateButtonVisible())
+                {
+                    double elapsedUpdate = Math.Max(0.0, now - Math.Max(stateChangeTime, updateFoundTime));
+                    DrawUpdateButton(g, now, elapsedUpdate);
+                }
             }
 
-            // 6. Secondary Buttons (left: 62, top: 292, 172x36 | right: 246, top: 292, 172x36)
-            DrawSecondaryButtons(g);
+            // 6. Secondary Buttons (hidden during Actualizando)
+            if (state != ScreenState.Actualizando)
+            {
+                DrawSecondaryButtons(g);
+            }
         }
 
         private void DrawCornerRadialGlow(Graphics g, int cornerX, int cornerY, int radiusX, int radiusY, Color centerColor)
@@ -443,7 +763,7 @@ namespace MapsScraperLauncher
         private void DrawTopBar(Graphics g, double now)
         {
             // Left: 8px status dot + "App local"
-            Color dotColor = (state == ScreenState.Arrancando)
+            Color dotColor = (state == ScreenState.Arrancando || state == ScreenState.Actualizando)
                 ? ColPrimary
                 : (state == ScreenState.Listo ? ColSuccess : ColDangerSolid);
             bool hasPulse = (state != ScreenState.Error);
@@ -453,7 +773,6 @@ namespace MapsScraperLauncher
 
             if (hasPulse)
             {
-                // Pulse: halo from 0 to 7px fading out, 2.2s infinite
                 float phase = (float)((now % 2.2) / 2.2);
                 float spread = phase * 7f;
                 int alpha = (int)((1f - phase) * 90f);
@@ -480,20 +799,39 @@ namespace MapsScraperLauncher
             }
 
             // Right: Status Pill (height 24, horizontal padding 12, radius 99)
-            string pillText = (state == ScreenState.Arrancando)
-                ? "Iniciando"
-                : (state == ScreenState.Listo ? "Activo · Puerto " + port : "Detenido");
-            Color pillBg = (state == ScreenState.Arrancando)
-                ? ColTonal
-                : (state == ScreenState.Listo ? ColSuccessBg : ColDangerBg);
-            Color pillFg = (state == ScreenState.Arrancando)
-                ? ColOnTonal
-                : (state == ScreenState.Listo ? ColSuccessPillText : ColDangerText);
+            string pillText;
+            Color pillBg;
+            Color pillFg;
+
+            if (state == ScreenState.Actualizando)
+            {
+                pillText = "Actualizando";
+                pillBg = ColTonal;
+                pillFg = ColOnTonal;
+            }
+            else if (state == ScreenState.Arrancando)
+            {
+                pillText = "Iniciando";
+                pillBg = ColTonal;
+                pillFg = ColOnTonal;
+            }
+            else if (state == ScreenState.Listo)
+            {
+                pillText = "Activo · Puerto " + port;
+                pillBg = ColSuccessBg;
+                pillFg = ColSuccessPillText;
+            }
+            else
+            {
+                pillText = "Detenido";
+                pillBg = ColDangerBg;
+                pillFg = ColDangerText;
+            }
 
             using (Font pillFont = new Font(fontFamilyName, 12f, FontStyle.Bold, GraphicsUnit.Pixel))
             {
                 SizeF textSize = g.MeasureString(pillText, pillFont, 300, StringFormat.GenericTypographic);
-                int pillW = (int)Math.Ceiling(textSize.Width) + 24; // 12px padding each side
+                int pillW = (int)Math.Ceiling(textSize.Width) + 24;
                 int pillH = 24;
                 Rectangle pillRect = new Rectangle(RectTopBar.Right - pillW, RectTopBar.Top, pillW, pillH);
 
@@ -517,14 +855,12 @@ namespace MapsScraperLauncher
 
         private void DrawCenterRing(Graphics g, double now, double elapsedInState)
         {
-            // ViewBox 0 0 72 72 at (204, 70), center (240, 106), radius 30, stroke 5
             float cx = 240f;
             float cy = 106f;
             float radius = 30f;
 
-            if (state == ScreenState.Arrancando)
+            if (state == ScreenState.Arrancando || state == ScreenState.Actualizando)
             {
-                // 1 turn every 2.4s (150 deg/s), 4 arcs of 68 deg
                 float baseAngle = (float)((now * 150.0) % 360.0) - 90f;
                 RectangleF arcBounds = new RectangleF(cx - radius, cy - radius, radius * 2f, radius * 2f);
 
@@ -543,12 +879,10 @@ namespace MapsScraperLauncher
             }
             else if (state == ScreenState.Listo)
             {
-                // "cl": 0.6s duration with 0.15s delay, cubic-bezier(.2,.9,.2,1)
-                // Each arc grows from 68 deg to 90 deg and transitions to #1e8e3e
                 float tCloseRaw = (float)((elapsedInState - 0.15) / 0.6);
                 float tClose = CubicBezier02_09_02_1(tCloseRaw);
 
-                float sweep = Lerp(68f, 92f, tClose); // 92f overlaps rounded caps seamlessly into a closed ring
+                float sweep = Lerp(68f, 92f, tClose);
                 float rotOffset = -90f;
                 RectangleF arcBounds = new RectangleF(cx - radius, cy - radius, radius * 2f, radius * 2f);
 
@@ -566,7 +900,6 @@ namespace MapsScraperLauncher
                     }
                 }
 
-                // "ck": checkmark M24 37.5 l8 8 l16 -17, thickness 5, length 36, 0.3s duration with 0.65s delay
                 if (elapsedInState > 0.65)
                 {
                     float tCheck = Math.Max(0f, Math.Min(1f, (float)((elapsedInState - 0.65) / 0.3)));
@@ -575,7 +908,6 @@ namespace MapsScraperLauncher
             }
             else if (state == ScreenState.Error)
             {
-                // "sk": shake +-4px horizontal at 20%, 40%, 60%, 80%, 0.3s duration with 0.1s delay
                 float shakeX = 0f;
                 if (elapsedInState >= 0.1 && elapsedInState <= 0.4)
                 {
@@ -589,7 +921,6 @@ namespace MapsScraperLauncher
                     g.DrawEllipse(ringPen, arcBounds);
                 }
 
-                // Exclamation mark: line M36 22 v17, dot at (36, 49) radius 2.5
                 float ox = RectRing.Left + shakeX;
                 float oy = RectRing.Top;
                 using (Pen exPen = new Pen(ColDangerSolid, 5f))
@@ -607,9 +938,6 @@ namespace MapsScraperLauncher
 
         private void DrawProgressiveCheckmark(Graphics g, float originX, float originY, float progress)
         {
-            // Segment 1: (24, 37.5) -> (32, 45.5), length = sqrt(64+64) = 11.31
-            // Segment 2: (32, 45.5) -> (48, 28.5), length = sqrt(256+289) = 23.35
-            // Total length ~= 34.66 (~36 in spec)
             PointF p0 = new PointF(originX + 24f, originY + 37.5f);
             PointF p1 = new PointF(originX + 32f, originY + 45.5f);
             PointF p2 = new PointF(originX + 48f, originY + 28.5f);
@@ -642,7 +970,6 @@ namespace MapsScraperLauncher
 
         private float EvaluateShakeOffset(float p)
         {
-            // Keyframes: 0% -> 0, 20% -> -4, 40% -> +4, 60% -> -4, 80% -> +4, 100% -> 0
             float[] times = new float[] { 0f, 0.2f, 0.4f, 0.6f, 0.8f, 1.0f };
             float[] vals = new float[] { 0f, -4f, 4f, -4f, 4f, 0f };
             for (int i = 0; i < times.Length - 1; i++)
@@ -658,13 +985,37 @@ namespace MapsScraperLauncher
 
         private void DrawTitleAndSubtitle(Graphics g)
         {
-            string titleText = (state == ScreenState.Arrancando)
-                ? "Preparando todo"
-                : (state == ScreenState.Listo ? "Todo listo" : "No pudimos iniciar");
+            string titleText;
+            string subText;
 
-            string subText = (state == ScreenState.Arrancando)
-                ? subtituloArrancando
-                : (state == ScreenState.Listo ? "La app está abierta en otra ventana" : errorSubtitle);
+            if (state == ScreenState.Actualizando)
+            {
+                titleText = "Actualizando la app";
+                subText = subtituloArrancando;
+            }
+            else if (state == ScreenState.Arrancando)
+            {
+                titleText = "Preparando todo";
+                subText = subtituloArrancando;
+            }
+            else if (state == ScreenState.Listo)
+            {
+                titleText = "Todo listo";
+                if (updateAvailable && !string.IsNullOrEmpty(remoteCommitSha))
+                {
+                    string shortSha = remoteCommitSha.Length >= 7 ? remoteCommitSha.Substring(0, 7) : remoteCommitSha;
+                    subText = "Hay una actualización en GitHub (" + shortSha + ")";
+                }
+                else
+                {
+                    subText = "La app está abierta en otra ventana";
+                }
+            }
+            else
+            {
+                titleText = "No pudimos iniciar";
+                subText = errorSubtitle;
+            }
 
             using (Font titleFont = new Font(fontFamilyName, 21f, FontStyle.Regular, GraphicsUnit.Pixel))
             using (Brush titleBrush = new SolidBrush(ColText))
@@ -677,8 +1028,9 @@ namespace MapsScraperLauncher
                 g.DrawString(titleText, titleFont, titleBrush, RectTitle, sf);
             }
 
-            using (Font subFont = new Font(fontFamilyName, 13.5f, FontStyle.Regular, GraphicsUnit.Pixel))
-            using (Brush subBrush = new SolidBrush(ColTextSecondary))
+            Color subColor = (state == ScreenState.Listo && updateAvailable) ? ColSuccessPillText : ColTextSecondary;
+            using (Font subFont = new Font(fontFamilyName, 13.5f, (state == ScreenState.Listo && updateAvailable) ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Brush subBrush = new SolidBrush(subColor))
             {
                 StringFormat sf = new StringFormat
                 {
@@ -693,7 +1045,6 @@ namespace MapsScraperLauncher
 
         private void DrawStepIndicator(Graphics g, double now)
         {
-            // 4 segments at (116, 248), width 248, height 4, gap 8, segment width 56, radius 2
             int segWidth = 56;
             int gap = 8;
             int h = 4;
@@ -708,7 +1059,6 @@ namespace MapsScraperLauncher
                 {
                     if (stepNum < currentStep)
                     {
-                        // Completed step: #1a73e8
                         using (Brush b = new SolidBrush(ColPrimary))
                         {
                             g.FillPath(b, segPath);
@@ -716,7 +1066,6 @@ namespace MapsScraperLauncher
                     }
                     else if (stepNum == currentStep)
                     {
-                        // Active step ("sh"): linear-gradient(90deg, azul, rojo, amarillo, verde, azul) shifting over 2s
                         float shift = (float)((now % 2.0) / 2.0) * (segWidth * 2f);
                         float gradStartX = sx - shift;
                         float gradWidth = segWidth * 2f;
@@ -737,7 +1086,6 @@ namespace MapsScraperLauncher
                     }
                     else
                     {
-                        // Pending step: #e8eaed
                         using (Brush b = new SolidBrush(ColProgressTrack))
                         {
                             g.FillPath(b, segPath);
@@ -749,22 +1097,21 @@ namespace MapsScraperLauncher
 
         private void DrawPrimaryButton(Graphics g, double elapsedInState)
         {
-            // Entrance animation "up": 0.35s cubic-bezier(.2,.9,.2,1), opacity 0 -> 1, translateY(12px) -> 0
             float tUp = CubicBezier02_09_02_1((float)(elapsedInState / 0.35));
             int alpha255 = (int)(tUp * 255f);
             if (alpha255 <= 2) return;
 
+            Rectangle baseRect = GetActivePrimaryRect();
             float slideY = (1f - tUp) * 12f;
             float hoverLift = hoverPrimary * -2f;
-            float scale = 1f - (pressPrimary * 0.03f); // scale(.97) on press
+            float scale = 1f - (pressPrimary * 0.03f);
 
-            int w = (int)Math.Round(RectPrimaryBtn.Width * scale);
-            int h = (int)Math.Round(RectPrimaryBtn.Height * scale);
-            int x = RectPrimaryBtn.X + (RectPrimaryBtn.Width - w) / 2;
-            int y = (int)Math.Round(RectPrimaryBtn.Y + slideY + hoverLift + (RectPrimaryBtn.Height - h) / 2f);
+            int w = (int)Math.Round(baseRect.Width * scale);
+            int h = (int)Math.Round(baseRect.Height * scale);
+            int x = baseRect.X + (baseRect.Width - w) / 2;
+            int y = (int)Math.Round(baseRect.Y + slideY + hoverLift + (baseRect.Height - h) / 2f);
             Rectangle btnRect = new Rectangle(x, y, w, h);
 
-            // Multi-layer soft shadow: 0 4px 12px rgba(26,115,232,.28), hover: 0 6px 18px rgba(26,115,232,.36)
             int shadowOffsetY = (int)Math.Round(Lerp(4f, 6f, hoverPrimary));
             float baseShadowAlpha = Lerp(71f, 92f, hoverPrimary) * tUp;
             for (int layer = 3; layer >= 1; layer--)
@@ -784,7 +1131,6 @@ namespace MapsScraperLauncher
                 }
             }
 
-            // Fill Color (#1a73e8 -> hover #1765cc -> pressed #185abc)
             Color bg = BlendColor(ColPrimary, ColPrimaryHover, hoverPrimary);
             bg = BlendColor(bg, ColPrimaryPressed, pressPrimary);
 
@@ -794,7 +1140,6 @@ namespace MapsScraperLauncher
                 g.FillPath(bb, bp);
             }
 
-            // Keyboard focus ring (2px #1a73e8 at 3px distance)
             if (focusedBtn == 1)
             {
                 Rectangle focusRect = new Rectangle(btnRect.X - 4, btnRect.Y - 4, btnRect.Width + 8, btnRect.Height + 8);
@@ -816,6 +1161,129 @@ namespace MapsScraperLauncher
                 };
                 g.DrawString(label, btnFont, tb, btnRect, sf);
             }
+        }
+
+        private void DrawUpdateButton(Graphics g, double now, double elapsedUpdate)
+        {
+            float tUp = CubicBezier02_09_02_1((float)(elapsedUpdate / 0.35));
+            int alpha255 = (int)(tUp * 255f);
+            if (alpha255 <= 2) return;
+
+            float slideY = (1f - tUp) * 12f;
+            float hoverLift = hoverUpdate * -2f;
+            float scale = 1f - (pressUpdate * 0.03f);
+
+            int w = (int)Math.Round(RectUpdateBtn.Width * scale);
+            int h = (int)Math.Round(RectUpdateBtn.Height * scale);
+            int x = RectUpdateBtn.X + (RectUpdateBtn.Width - w) / 2;
+            int y = (int)Math.Round(RectUpdateBtn.Y + slideY + hoverLift + (RectUpdateBtn.Height - h) / 2f);
+            Rectangle btnRect = new Rectangle(x, y, w, h);
+
+            // Soft emerald shadow
+            int shadowOffsetY = (int)Math.Round(Lerp(4f, 6f, hoverUpdate));
+            float baseShadowAlpha = Lerp(65f, 88f, hoverUpdate) * tUp;
+            for (int layer = 3; layer >= 1; layer--)
+            {
+                int spread = layer * 2;
+                Rectangle sRect = new Rectangle(
+                    btnRect.X - spread / 2,
+                    btnRect.Y + shadowOffsetY - spread / 3,
+                    btnRect.Width + spread,
+                    btnRect.Height + spread
+                );
+                int layerAlpha = (int)(baseShadowAlpha / (layer * 1.35f));
+                using (GraphicsPath sp = CreateRoundedRect(sRect, sRect.Height))
+                using (Brush sb = new SolidBrush(Color.FromArgb(Math.Min(255, layerAlpha), ColSuccess)))
+                {
+                    g.FillPath(sb, sp);
+                }
+            }
+
+            Color bg = BlendColor(ColSuccess, ColSuccessHover, hoverUpdate);
+            bg = BlendColor(bg, ColSuccessPressed, pressUpdate);
+
+            using (GraphicsPath bp = CreateRoundedRect(btnRect, btnRect.Height))
+            using (Brush bb = new SolidBrush(Color.FromArgb(alpha255, bg)))
+            {
+                g.FillPath(bb, bp);
+            }
+
+            if (focusedBtn == 4)
+            {
+                Rectangle focusRect = new Rectangle(btnRect.X - 4, btnRect.Y - 4, btnRect.Width + 8, btnRect.Height + 8);
+                using (GraphicsPath fp = CreateRoundedRect(focusRect, focusRect.Height))
+                using (Pen fPen = new Pen(Color.FromArgb(alpha255, ColSuccess), 2f))
+                {
+                    g.DrawPath(fPen, fp);
+                }
+            }
+
+            string label = "Actualizar";
+            using (Font btnFont = new Font(fontFamilyName, 15f, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                SizeF textSz = g.MeasureString(label, btnFont, 200, StringFormat.GenericTypographic);
+                float iconSize = 18f;
+                float gap = 8f;
+                float totalW = iconSize + gap + textSz.Width;
+                float startX = btnRect.X + (btnRect.Width - totalW) / 2f;
+                float iconY = btnRect.Y + (btnRect.Height - iconSize) / 2f;
+
+                DrawDownloadIcon(g, startX, iconY, iconSize, Color.FromArgb(alpha255, Color.White));
+
+                using (Brush tb = new SolidBrush(Color.FromArgb(alpha255, Color.White)))
+                {
+                    StringFormat sf = new StringFormat { LineAlignment = StringAlignment.Center };
+                    RectangleF textRect = new RectangleF(startX + iconSize + gap, btnRect.Y, textSz.Width + 8f, btnRect.Height);
+                    g.DrawString(label, btnFont, tb, textRect, sf);
+                }
+            }
+
+            // Subtle pulsing notification dot on top-right edge of the Update pill
+            float pulse = (float)((now % 2.0) / 2.0);
+            float dotX = btnRect.Right - 14f;
+            float dotY = btnRect.Top + 12f;
+            int haloAlpha = (int)((1f - pulse) * 140f * tUp);
+            if (haloAlpha > 0)
+            {
+                float r = 3.5f + pulse * 6f;
+                using (Brush hb = new SolidBrush(Color.FromArgb(haloAlpha, GYellow)))
+                {
+                    g.FillEllipse(hb, dotX - r, dotY - r, r * 2f, r * 2f);
+                }
+            }
+            using (Brush db = new SolidBrush(Color.FromArgb(alpha255, GYellow)))
+            {
+                g.FillEllipse(db, dotX - 3.5f, dotY - 3.5f, 7f, 7f);
+            }
+        }
+
+        private void DrawDownloadIcon(Graphics g, float x, float y, float size, Color color)
+        {
+            GraphicsState stateBackup = g.Save();
+            g.TranslateTransform(x, y);
+            g.ScaleTransform(size / 24f, size / 24f);
+
+            using (Brush b = new SolidBrush(color))
+            {
+                // Material download arrow: M19 9h-4V3H9v6H5l7 7 7-7z M5 18v2h14v-2H5z
+                using (GraphicsPath p = new GraphicsPath())
+                {
+                    p.AddPolygon(new PointF[]
+                    {
+                        new PointF(9f, 3f),
+                        new PointF(15f, 3f),
+                        new PointF(15f, 9f),
+                        new PointF(19f, 9f),
+                        new PointF(12f, 16f),
+                        new PointF(5f, 9f),
+                        new PointF(9f, 9f)
+                    });
+                    g.FillPath(b, p);
+                }
+                g.FillRectangle(b, 5f, 18f, 14f, 2.2f);
+            }
+
+            g.Restore(stateBackup);
         }
 
         private void DrawSecondaryButtons(Graphics g)
@@ -904,7 +1372,6 @@ namespace MapsScraperLauncher
 
         private void DrawMaterialIcon16(Graphics g, string iconType, float x, float y, Color color)
         {
-            // Scale 24x24 Material viewBox to 16x16
             GraphicsState stateBackup = g.Save();
             g.TranslateTransform(x, y);
             g.ScaleTransform(16f / 24f, 16f / 24f);
@@ -913,7 +1380,6 @@ namespace MapsScraperLauncher
             {
                 if (iconType == "carpeta")
                 {
-                    // M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z
                     using (GraphicsPath p = new GraphicsPath())
                     {
                         p.AddPolygon(new PointF[]
@@ -934,7 +1400,6 @@ namespace MapsScraperLauncher
                 }
                 else if (iconType == "cerrar")
                 {
-                    // M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z
                     using (GraphicsPath p = new GraphicsPath())
                     {
                         p.AddPolygon(new PointF[]
@@ -957,12 +1422,10 @@ namespace MapsScraperLauncher
                 }
                 else if (iconType == "detener")
                 {
-                    // M6 6h12v12H6z
                     g.FillRectangle(b, 6f, 6f, 12f, 12f);
                 }
                 else if (iconType == "lista")
                 {
-                    // M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z
                     g.FillRectangle(b, 3f, 7f, 2f, 2f);
                     g.FillRectangle(b, 3f, 11f, 2f, 2f);
                     g.FillRectangle(b, 3f, 15f, 2f, 2f);
@@ -1008,6 +1471,8 @@ namespace MapsScraperLauncher
         private void OnFormShown(object sender, EventArgs e)
         {
             ThreadPool.QueueUserWorkItem(_ => StartBackendAndOpen());
+            // Start GitHub update check in parallel right away
+            TriggerGitHubUpdateCheck();
         }
 
         private bool IsPortOpen(int checkPort)
@@ -1039,14 +1504,12 @@ namespace MapsScraperLauncher
         {
             try
             {
-                // Paso 1 de 4: Verificando entorno local
                 SetStartupStep(1, "Verificando archivos y entorno local");
                 Thread.Sleep(320);
 
                 string nodeModulesPath = Path.Combine(appDir, "node_modules");
                 string distIndexPath = Path.Combine(appDir, "frontend", "dist", "index.html");
 
-                // Paso 2 de 4: Dependencias y compilación
                 SetStartupStep(2, "Comprobando módulos y paneles locales");
                 if (!Directory.Exists(nodeModulesPath) || !File.Exists(distIndexPath))
                 {
@@ -1068,7 +1531,6 @@ namespace MapsScraperLauncher
                     Thread.Sleep(280);
                 }
 
-                // Paso 3 de 4: Iniciando el servidor y el motor de Maps
                 SetStartupStep(3, "Iniciando el servidor y el motor de Maps");
 
                 if (!IsPortOpen(port))
@@ -1126,13 +1588,11 @@ namespace MapsScraperLauncher
                     Thread.Sleep(450);
                 }
 
-                // Paso 4 de 4: Abriendo ventana principal automáticamente
                 SetStartupStep(4, "Abriendo ventana de la aplicación...");
                 Thread.Sleep(350);
 
                 OpenAppWindow();
 
-                // Transition to "Listo" (closes ring into green checkmark and slides up "Abrir la app" button)
                 Thread.Sleep(220);
                 TransitionToState(ScreenState.Listo);
             }
@@ -1174,16 +1634,27 @@ namespace MapsScraperLauncher
             }
         }
 
+        private void StopServerProcess()
+        {
+            try
+            {
+                if (serverProcess != null && !serverProcess.HasExited)
+                {
+                    serverProcess.Kill();
+                    serverProcess.Dispose();
+                    serverProcess = null;
+                }
+            }
+            catch { }
+        }
+
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
             try
             {
                 if (animTimer != null) animTimer.Stop();
-                if (serverProcess != null && !serverProcess.HasExited)
-                {
-                    serverProcess.Kill();
-                    serverProcess.Dispose();
-                }
+                if (updateCheckTimer != null) updateCheckTimer.Stop();
+                StopServerProcess();
             }
             catch { }
         }

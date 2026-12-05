@@ -52,6 +52,8 @@ if exist "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" (
     "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe /win32icon:"maps-scraper.ico" /out:"MapsScraperOutreach.exe" /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll "Launcher.cs" >nul 2>nul
 )
 
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/burde23/maps-scraper-outreach/commits/main' -Headers @{ 'User-Agent' = 'MapsScraperInstaller' }; if ($r.sha) { if (-not (Test-Path 'data')) { New-Item -ItemType Directory -Path 'data' | Out-Null }; Set-Content -Path 'data\version.txt' -Value $r.sha.Trim() -NoNewline } } catch {}" >nul 2>nul
+
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $desktop = [Environment]::GetFolderPath('Desktop'); $s = $ws.CreateShortcut((Join-Path $desktop 'Maps Scraper & WhatsApp.lnk')); $s.TargetPath = (Join-Path '%~dp0' 'MapsScraperOutreach.exe'); $s.WorkingDirectory = '%~dp0'; $s.IconLocation = (Join-Path '%~dp0' 'maps-scraper.ico'); $s.Description = 'Buscador de Google Maps y WhatsApp Outreach Local'; $s.Save()" >nul 2>nul
 
 echo.

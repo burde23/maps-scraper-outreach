@@ -54,6 +54,13 @@ stateDiagram-v2
 - **Zona de acción:** Botón primario **`"Reintentar"`**.
 - **Botones secundarios:** `"Ver detalles"` (icono `lista`) y `"Carpeta de Excels"` (icono `carpeta`).
 
+### Detector automático de actualizaciones de GitHub (`CheckGitHubUpdateWorker` & Tablero `Actualizando`)
+- Al abrir el Launcher y cada **3 minutos** en segundo plano, consulta la última commit de `main` en `https://api.github.com/repos/burde23/maps-scraper-outreach/commits/main` (TLS 1.2) y la compara contra el SHA local (`.git/HEAD` o `data/version.txt`).
+- Si detecta una commit nueva:
+  - El subtítulo cambia a **`"Hay una actualización en GitHub (<hash>)"`** en verde `#137333`.
+  - La zona de acción se divide suavemente en dos pastillas (`40, 224, 194×52` y `246, 224, 194×52`): **`"Abrir la app"`** (azul `#1a73e8`) y **`"Actualizar"`** (verde `#1e8e3e` con flecha de descarga y punto pulsante amarillo).
+- Al hacer clic en **`"Actualizar"`**, el Launcher pasa al estado **`Actualizando`**, detiene el servidor local, ejecuta `Actualizar_App.bat --auto` (que descarga la última versión preservando `data/` y `excels/`, guarda el nuevo SHA en `data/version.txt` y vuelve a abrir `MapsScraperOutreach.exe` automáticamente).
+
 ---
 
 ## 3. Cómo Recompilar `MapsScraperOutreach.exe`
