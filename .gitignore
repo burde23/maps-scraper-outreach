@@ -1,7 +1,7 @@
 node_modules/
 frontend/node_modules/
 temp/*.xlsx
-data/whatsapp-session/
-data/version.txt
+excels/
+data/
 .env
 *.log

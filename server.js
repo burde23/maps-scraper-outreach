@@ -428,6 +428,143 @@ app.get('/api/excels/:filename/preview', async (req, res) => {
 });
 
 /**
+ * 12b. POST /api/excels/:filename/import-section -> Restores a local .xlsx file into Mis secciones
+ */
+app.post('/api/excels/:filename/import-section', async (req, res) => {
+  const safeFilename = path.basename(decodeURIComponent(req.params.filename || ''));
+  const filePath = path.join(excelsDir, safeFilename);
+
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).json({ success: false, error: 'Archivo Excel no encontrado.' });
+  }
+
+  try {
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(filePath);
+    const worksheet = workbook.worksheets[0];
+    if (!worksheet) {
+      return res.status(400).json({ success: false, error: 'El Excel no contiene hojas.' });
+    }
+
+    const db = readDb();
+    const defaultCc = db.settings.defaultCountryCode || '54';
+
+    const headers = [];
+    const contacts = [];
+    const getCellText = (cell) => {
+      if (!cell || cell.value == null) return '';
+      let val = cell.value;
+      if (typeof val === 'object') {
+        val = val.text || val.hyperlink || '';
+      }
+      return String(val || '').trim();
+    };
+
+    worksheet.eachRow((row, rowNumber) => {
+      if (rowNumber === 1) {
+        row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+          headers[colNumber - 1] = getCellText(cell).toLowerCase();
+        });
+        return;
+      }
+
+      const rowObj = {};
+      row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+        const key = headers[colNumber - 1] || `col_${colNumber}`;
+        rowObj[key] = getCellText(cell);
+      });
+
+      const pick = (...patterns) => {
+        for (const p of patterns) {
+          const foundKey = Object.keys(rowObj).find((k) => k.includes(p));
+          if (foundKey && rowObj[foundKey]) return rowObj[foundKey];
+        }
+        return '';
+      };
+
+      const name = pick('comercio', 'negocio', 'nombre');
+      if (!name) return;
+
+      const phone = pick('teléfono', 'telefono', 'número', 'numero', 'contacto');
+      const whatsapp = pick('link whatsapp', 'whatsapp');
+      const website = pick('página web', 'pagina web', 'web');
+      const instagram = pick('instagram');
+      const facebook = pick('facebook');
+      const otherSocial = pick('tiktok', 'linkedin');
+      const emailRaw = pick('email', 'correo');
+      const statusLabel = pick('presencia digital').toLowerCase();
+      const contactStatus = pick('estado whatsapp').toLowerCase();
+
+      const whatsappPhone = normalizeWhatsAppPhone(phone, whatsapp, defaultCc);
+      const tiktok = otherSocial.toLowerCase().includes('tiktok') ? otherSocial : '';
+      const linkedin = otherSocial.toLowerCase().includes('linkedin') ? otherSocial : '';
+
+      let digitalStatus = 'sin_web';
+      if (website && (instagram || facebook || tiktok || linkedin)) digitalStatus = 'web_y_redes';
+      else if (website) digitalStatus = 'solo_web';
+      else if (instagram || facebook || tiktok || linkedin || statusLabel.includes('redes')) digitalStatus = 'solo_redes';
+
+      contacts.push({
+        id: `imp_${Date.now()}_${rowNumber}_${Math.random().toString(36).substring(2, 5)}`,
+        name,
+        category: pick('rubro', 'categoría', 'categoria') || 'Comercio',
+        address: pick('lugar', 'dirección', 'direccion'),
+        phone,
+        whatsapp: whatsapp || (whatsappPhone ? `https://wa.me/${whatsappPhone}` : ''),
+        whatsappPhone,
+        website,
+        instagram,
+        facebook,
+        tiktok,
+        linkedin,
+        email: emailRaw ? emailRaw.split(/[,;\s]+/).filter(Boolean) : [],
+        digitalStatus,
+        rating: pick('rating'),
+        reviews: pick('reseñas', 'resenas'),
+        mapsUrl: pick('ubicación', 'ubicacion', 'maps'),
+        contacted: contactStatus.includes('contactado'),
+        contactedAt: contactStatus.includes('contactado') ? new Date().toISOString() : null,
+        createdAt: new Date().toISOString()
+      });
+    });
+
+    if (contacts.length === 0) {
+      return res.status(400).json({ success: false, error: 'No se encontraron contactos válidos en este Excel.' });
+    }
+
+    // Derive clean section name from Excel filename (e.g. maps_ferreterias_caballito_1793...xlsx -> Ferreterias caballito)
+    const rawLabel = safeFilename
+      .replace(/\.xlsx$/i, '')
+      .replace(/^(maps|contactos)_/i, '')
+      .replace(/_\d{10,}$/, '')
+      .replace(/_/g, ' ')
+      .trim();
+    const sectionName = rawLabel
+      ? rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1)
+      : safeFilename.replace(/\.xlsx$/i, '');
+
+    const newSection = {
+      id: `sec_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      name: sectionName,
+      query: sectionName,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      countryCode: defaultCc,
+      excelFilename: safeFilename,
+      contacts
+    };
+
+    db.sections.unshift(newSection);
+    writeDb(db);
+
+    res.json({ success: true, section: newSection, importedCount: contacts.length });
+  } catch (err) {
+    console.error('Error importando Excel a sección:', err);
+    res.status(500).json({ success: false, error: 'No se pudo importar este archivo Excel.' });
+  }
+});
+
+/**
  * 13. DELETE /api/excels/:filename -> Deletes a local Excel file permanently
  */
 app.delete('/api/excels/:filename', (req, res) => {

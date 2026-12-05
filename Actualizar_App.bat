@@ -18,7 +18,10 @@ taskkill /F /IM MapsScraperOutreach.exe >nul 2>nul
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetTCPConnection -LocalPort 3005 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }" >nul 2>nul
 timeout /t 1 /nobreak >nul
 
-echo [2/5] Descargando ultima version desde GitHub...
+echo [2/5] Respaldando datos locales y descargando ultima version desde GitHub...
+if exist "data\database.json" (
+    copy /Y "data\database.json" "data\database.backup.json" >nul 2>nul
+)
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri 'https://github.com/burde23/maps-scraper-outreach/archive/refs/heads/main.zip' -OutFile '_update.zip'; if (Test-Path '_update_tmp') { Remove-Item '_update_tmp' -Recurse -Force }; Expand-Archive -Path '_update.zip' -DestinationPath '_update_tmp' -Force; Get-ChildItem -Path '_update_tmp\maps-scraper-outreach-main' | Where-Object { $_.Name -notin @('data','excels','node_modules') } | Copy-Item -Destination '.' -Recurse -Force; Remove-Item '_update.zip' -Force -ErrorAction SilentlyContinue; Remove-Item '_update_tmp' -Recurse -Force -ErrorAction SilentlyContinue"
 
 echo [3/5] Registrando version instalada (commit de GitHub)...

@@ -596,6 +596,30 @@ export default function App() {
     }
   };
 
+  // Restaurar / importar un archivo Excel local como una sección en Mis secciones
+  const handleImportExcelToSection = async (filename, e) => {
+    if (e) e.stopPropagation();
+    setOpeningExcelName(filename);
+    try {
+      const res = await fetch(
+        `${backendUrl}/api/excels/${encodeURIComponent(filename)}/import-section`,
+        { method: 'POST' }
+      );
+      const data = await res.json();
+      if (data.success && data.section) {
+        await fetchSectionsAndSettings(data.section.id);
+        setExcelPreview(null);
+        setDrawerView('contacts');
+      } else {
+        alert(data.error || 'No se pudo importar este Excel como sección.');
+      }
+    } catch {
+      alert('Error importando Excel a Mis secciones.');
+    } finally {
+      setOpeningExcelName(null);
+    }
+  };
+
   // Eliminar un archivo Excel local de forma inmediata y permanente
   const handleDeleteExcelFile = async (filename, e) => {
     if (e) e.stopPropagation();
@@ -2032,6 +2056,16 @@ export default function App() {
                             </div>
 
                             <div className="flex items-center gap-1 flex-shrink-0">
+                              <button
+                                type="button"
+                                className="card-icon-btn"
+                                title="Restaurar este Excel como sección en Mis secciones"
+                                aria-label="Restaurar en Mis secciones"
+                                style={{ color: '#1a73e8' }}
+                                onClick={(e) => handleImportExcelToSection(file.filename, e)}
+                              >
+                                <MaterialIcon name="agregar" size={18} />
+                              </button>
                               <button
                                 type="button"
                                 className="card-icon-btn"
