@@ -3379,37 +3379,21 @@ export default function App() {
 
                       <div className="flex items-center gap-2">
                         {waUrl ? (
-                          <>
-                            <button
-                              type="button"
-                              disabled={isWaCampaignActive || isCurrentlySending}
-                              onClick={() => handleAutoSendSingleContact(contact)}
-                              className="btn-primary flex-1 disabled:opacity-60"
-                              style={{ backgroundColor: '#1e8e3e' }}
-                              title="Abre WhatsApp Web y envía la secuencia automáticamente"
-                            >
-                              <MaterialIcon name="enviar" size={16} />
-                              <span>
-                                {isCurrentlySending ? 'Enviando…' : 'Auto-enviar'}
-                              </span>
-                            </button>
-
-                            <a
-                              href={waUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              onClick={() => {
-                                if (!contact.contacted) {
-                                  handleToggleContacted(activeSection.id, contact, true);
-                                }
-                              }}
-                              className="btn-tonal no-underline"
-                              style={{ padding: '0 12px', fontSize: '13px' }}
-                              title="Abrir chat manualmente en wa.me"
-                            >
-                              <MaterialIcon name="chat" size={16} />
-                            </a>
-                          </>
+                          <a
+                            href={waUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={() => {
+                              if (!contact.contacted) {
+                                handleToggleContacted(activeSection.id, contact, true);
+                              }
+                            }}
+                            className="btn-primary flex-1 no-underline"
+                            style={{ backgroundColor: '#1e8e3e' }}
+                          >
+                            <MaterialIcon name="chat" size={18} />
+                            <span>Enviar WhatsApp</span>
+                          </a>
                         ) : (
                           <div
                             className="flex-1 flex items-center justify-center rounded-full"
